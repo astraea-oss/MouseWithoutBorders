@@ -5443,7 +5443,7 @@ impl ReceiverClipboardState {
                             self.tracker.mark_observed(current_id);
                             return Ok(false);
                         }
-                        if current_id.is_some() && !self.tracker.is_observed(&current_id) {
+                        if self.local_copy_wins(config, &current_id) {
                             self.offer_item(config, writer, current, false).await?;
                             return Ok(false);
                         }
@@ -5492,6 +5492,18 @@ impl ReceiverClipboardState {
         }
     }
 
+    /// Whether an incoming offer loses to a local copy this peer hasn't seen,
+    /// in which case the local copy is offered back instead. That settles two
+    /// sides copying at once. A phone that only gets this machine's clipboard
+    /// when it's sent on purpose never sees local copies, so its sends would
+    /// always lose; there it always wins.
+    fn local_copy_wins(&self, config: &AppConfig, current_id: &Option<ClipboardContentId>) -> bool {
+        if self.records_phone_writes.is_some() && !config.phone.send_clipboard_to_phones {
+            return false;
+        }
+        current_id.is_some() && !self.tracker.is_observed(current_id)
+    }
+
     async fn handle_text_offer(
         &mut self,
         config: &AppConfig,
@@ -5506,7 +5518,7 @@ impl ReceiverClipboardState {
             self.tracker.mark_observed(current_id);
             return Ok(());
         }
-        if current_id.is_some() && !self.tracker.is_observed(&current_id) {
+        if self.local_copy_wins(config, &current_id) {
             self.offer_item(config, writer, current, false).await?;
             return Ok(());
         }
