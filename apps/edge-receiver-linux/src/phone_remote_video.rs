@@ -30,17 +30,76 @@ const QUALITY_STEP: u8 = 4;
 /// A still window still gets a frame this often.
 pub(crate) const KEEPALIVE: Duration = Duration::from_millis(500);
 
+/// The receiver's own GStreamer plugin cache, under its state directory.
+fn registry_path() -> std::path::PathBuf {
+    edge_common::default_state_dir().join("gstreamer-registry.bin")
+}
+
+/// Points GStreamer at [`registry_path`] instead of the cache it shares with
+/// every other program, unless `GST_REGISTRY` is already set. Call before
+/// any other thread starts.
+pub(crate) fn use_own_registry() {
+    if std::env::var_os("GST_REGISTRY").is_none() {
+        // SAFETY: called first thing in `main`, while this is the only thread.
+        unsafe { std::env::set_var("GST_REGISTRY", registry_path()) };
+    }
+}
+
 /// Whether this computer can stream video: wlr-screencopy, and GStreamer with
 /// NVENC HEVC.
+///
+/// GStreamer caches which elements each plugin provided and only checks a
+/// plugin again when its file changes. If the NVIDIA plugin was checked while
+/// its libraries didn't match the running driver (an update before the
+/// reboot), the cache says there's no encoder until something removes it.
+/// So the receiver's own cache is rebuilt once per process, before GStreamer
+/// starts; that costs about a second.
 pub(crate) fn available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        gst::init().is_ok()
-            && ["nvh265enc", "h265parse", "appsrc", "appsink"]
-                .iter()
-                .all(|name| gst::ElementFactory::find(name).is_some())
-            && ScreenCopy::connect().is_ok()
+    *AVAILABLE.get_or_init(|| match missing() {
+        None => {
+            tracing::info!("video remote view available (NVENC HEVC)");
+            true
+        }
+        Some(reason) => {
+            tracing::warn!(
+                reason,
+                "video remote view unavailable; phones get JPEG frames"
+            );
+            false
+        }
     })
+}
+
+/// What video needs that this computer lacks, if anything.
+fn missing() -> Option<String> {
+    if std::env::var_os("GST_REGISTRY").is_some_and(|path| path == registry_path().as_os_str()) {
+        match std::fs::remove_file(registry_path()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(%error, "couldn't clear the GStreamer plugin cache"),
+        }
+    }
+    if let Err(error) = gst::init() {
+        return Some(format!("GStreamer didn't start: {error}"));
+    }
+    let absent: Vec<_> = ["nvh265enc", "h265parse", "appsrc", "appsink"]
+        .into_iter()
+        .filter(|name| gst::ElementFactory::find(name).is_none())
+        .collect();
+    if !absent.is_empty() {
+        let mut reason = format!("GStreamer element(s) not found: {}", absent.join(", "));
+        if absent.contains(&"nvh265enc") {
+            // NVENC can't open a session while the NVIDIA libraries and the
+            // running driver differ, which lasts until a reboot.
+            reason.push_str(" (if the NVIDIA driver was updated since boot, reboot)");
+        }
+        return Some(reason);
+    }
+    if let Err(error) = ScreenCopy::connect() {
+        return Some(format!("wlr-screencopy unavailable: {error:#}"));
+    }
+    None
 }
 
 /// Text favours sharp still content; Media favours motion.
