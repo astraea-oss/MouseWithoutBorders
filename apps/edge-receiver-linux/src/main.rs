@@ -172,8 +172,17 @@ impl From<TestCaptureEdge> for Edge {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Changing the environment is only sound before other threads exist.
+    phone_remote_video::use_own_registry();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to start the async runtime")?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
     let args = Args::parse();
     // Control commands talk to the running receiver; they aren't receivers.
     if let Some(command) = args.command {
@@ -316,6 +325,9 @@ async fn run_main(receiver_log: PathBuf) -> Result<()> {
         return Ok(());
     }
 
+    // Probing video rebuilds GStreamer's plugin cache, which takes about a
+    // second; do it now rather than when the first phone says hello.
+    tokio::task::spawn_blocking(phone_remote_video::available);
     let backend = ReceiverBackend::from_config(&config)?;
     run_node(
         config,
