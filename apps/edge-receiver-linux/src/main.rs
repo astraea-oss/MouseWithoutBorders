@@ -89,6 +89,8 @@ mod acceptor;
 mod clipboard_hub;
 mod control;
 mod control_link;
+mod media_cli;
+mod media_mpris;
 mod notification_hub;
 mod notification_removals;
 mod notification_setup;
@@ -129,6 +131,8 @@ struct Args {
     test_audio_route: bool,
     #[arg(long, help = "Play a short test tone through the audio playback path")]
     test_audio_playback: bool,
+    #[arg(long, help = "Watch and control MPRIS media players from the terminal")]
+    test_media: bool,
     #[arg(long, help = "Disable the StatusNotifier tray item")]
     no_tray: bool,
     #[arg(long, hide = true)]
@@ -280,6 +284,10 @@ async fn run_main(receiver_log: PathBuf) -> Result<()> {
     if args.test_audio_playback {
         edge_linux_audio::test_audio_playback().await?;
         return Ok(());
+    }
+
+    if args.test_media {
+        return media_cli::run().await;
     }
 
     if args.test_audio_route {

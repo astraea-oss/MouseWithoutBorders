@@ -19,10 +19,12 @@ edge-crypto = { path = "../../crates/edge-crypto" }
 edge-geometry = { path = "../../crates/edge-geometry" }
 edge-linux-input = { path = "../../crates/edge-linux-input" }
 edge-linux-audio = { path = "../../crates/edge-linux-audio" }
+edge-media = { path = "../../crates/edge-media" }
 edge-protocol = { path = "../../crates/edge-protocol" }
 edge-runtime = { path = "../../crates/edge-runtime" }
 edge-ui = { path = "../../crates/edge-ui" }
 crc32fast = "1.5"
+futures-util.workspace = true
 getrandom = "0.2"
 hex.workspace = true
 if-addrs = "0.15"
@@ -34,7 +36,7 @@ sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2 = { version = "0.6.4", features = ["all"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
 tracing.workspace = true
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 gstreamer = "0.25.4"

@@ -63,23 +63,31 @@ New crate `crates/edge-media`: state types, reducer, wire conversion, limits and
 artwork thumbnailing. It is platform-neutral, so a future Windows SMTC source
 can implement the same `MediaSource` trait.
 
-- **Discovery, without a race.**
-  1. Subscribe to `NameOwnerChanged` first, buffering its events.
+- **Discovery, without a race** (implemented and tested in M0; see the
+  [spike record](../testing/media-mpris-spike.md)).
+  1. Install the match rules first: `NameOwnerChanged` for the MPRIS
+     namespace, and every signal on `/org/mpris/MediaPlayer2` (this covers
+     `PropertiesChanged` and `Seeked` from all players, in one ordered
+     stream).
   2. Call `ListNames`, then `GetNameOwner` for each `org.mpris.MediaPlayer2.*`
      name.
-  3. Apply the buffered events in order.
+  3. Replay every queued `NameOwnerChanged`, in order. Each is absolute and
+     applied idempotently, so events the list already reflects change
+     nothing. (They can't be skipped by serial number: dbus-broker stamps
+     every message it sends with serial 0xFFFFFFFF.)
 
   Key players by the **unique owner** (`:1.42`). A name that changes owner is
-  a new player, and several instances of one app (`vlc.instance123`) stay
-  distinct. Ignore names we publish ourselves (M4).
+  a new player. Ignore names we publish ourselves (M4). **One process, one
+  player:** VLC owns `vlc` and `vlc.instance<pid>` on two connections. Only the
+  first connection per process (`GetConnectionUnixProcessID`) is used; the
+  others are held in reserve and take over if it closes.
 
-  For each new owner, also without a race:
-  1. Install that owner's `PropertiesChanged` and `Seeked` match rules first,
-     buffering what they deliver.
-  2. Read all properties with `GetAll`.
-  3. Apply the buffered signals. For a property named in
-     `invalidated_properties`, read it again.
-  4. Only then add the player to the snapshot.
+  Each new player is read with `GetAll`. Its signals are already subscribed
+  (step 1). A signal **older** than the `GetAll` reply is dropped, because the
+  reply reflects it. That is decided by the sender's serial number, which a
+  player's connection increases with every message it sends. Newer signals
+  are applied. The same rule orders `Seeked` against `Position` reads. A
+  `PropertiesChanged` with `invalidated_properties` triggers a fresh `GetAll`.
 - **Position.** MPRIS does not signal ordinary playback progress. Read
   `Position` on every state change and on `Seeked`. While the phone reports the
   page visible (`Foreground`, below), re-read it every 2 s to correct drift.
@@ -282,7 +290,10 @@ HyprMobile milestones name the edge-kvm commit they require.
 
 - [ ] MPRIS spike using Spotify, Firefox, mpv and a VLC instance. Record the
   metadata, artwork URL kinds, `Can*` values, `Seeked` behaviour and the
-  multi-instance names each provides.
+  multi-instance names each provides. **VLC and Chromium done** with
+  `edge-receiver-linux --test-media`
+  ([record](../testing/media-mpris-spike.md)); Spotify, Firefox and mpv
+  pending.
 - [ ] Android, on the CMF Phone 2 Pro (Android 16) and an API 29–32 emulator:
   a remote-only framework `MediaSession` card under the current
   `connectedDevice` service, with no `mediaPlayback` type. Confirm which

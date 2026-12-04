@@ -12,6 +12,7 @@ members = [
   "crates/edge-keymap",
   "crates/edge-linux-audio",
   "crates/edge-linux-input",
+  "crates/edge-media",
   "crates/edge-ui",
   "crates/edge-windows-input",
   "crates/edge-windows-audio",

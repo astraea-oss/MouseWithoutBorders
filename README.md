@@ -127,11 +127,17 @@ Useful checks:
 cargo run -p edge-receiver-linux -- --test-clipboard
 cargo run -p edge-receiver-linux -- --test-input pointer
 cargo run -p edge-receiver-linux -- --test-capture left
+cargo run -p edge-receiver-linux -- --test-media
 ```
 
 The capture check uses the desktop InputCapture portal and reports event counts
 without printing key codes or typed text. Cross the selected edge to activate
 it; `Ctrl+Alt+Pause` releases capture locally even without a peer.
+
+The media check lists the MPRIS players on the session bus (Spotify, browsers,
+VLC, mpv with `mpv-mpris`) and follows them live. Type `help` for commands:
+play, pause, next, previous, seek, shuffle, loop and volume go to the selected
+player, and `info` shows what a player provides. No peer is needed.
 
 With `[clipboard].enabled = true`, connected devices automatically synchronize
 text clipboard changes in both directions. With `images_enabled = true`, static
