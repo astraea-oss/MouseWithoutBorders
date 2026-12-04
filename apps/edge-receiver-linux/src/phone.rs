@@ -27,11 +27,13 @@ use std::{
 use anyhow::{Context, Result};
 use edge_clipboard::ClipboardPeerFeatures;
 use edge_common::{AppConfig, Role};
-use edge_crypto::{NoiseSession, PhoneFeature, PinStatus, PinStore, PinnedPhone};
+use edge_crypto::{
+    NoiseSession, PEER_GRANTS, PHONE_GRANTS, PhoneFeature, PinStatus, PinStore, PinnedPhone,
+};
 use edge_protocol::{
     AudioDirection, CLIPBOARD_IMAGE_EXTENSION, ClipboardCancelReason, ClipboardEvent, Frame,
     HYPR_PHONE_EXTENSION, Heartbeat, Hello, NOTIFICATIONS_EXTENSION, PHONE_AUDIO_INVITE_EXTENSION,
-    PHONE_WINDOW_FOCUS_EXTENSION, PHONE_WINDOW_GESTURES_EXTENSION,
+    PHONE_GRANTS_EXTENSION, PHONE_WINDOW_FOCUS_EXTENSION, PHONE_WINDOW_GESTURES_EXTENSION,
     PHONE_WINDOW_NAVIGATION_EXTENSION, PHONE_WINDOW_TYPING_EXTENSION, PHONE_WINDOW_VIDEO_EXTENSION,
     PHONE_WINDOW_VIDEO_MODES_EXTENSION, PHONE_WINDOW_VIEW_CHUNKS_EXTENSION,
     PHONE_WINDOW_VIEW_EXTENSION, PROTOCOL_VERSION, PhoneEvent, RemoteAction, RemoteError,
@@ -41,7 +43,8 @@ use edge_runtime::{SecureFrameReader, SecureFrameSession, SecureFrameWriter};
 use tokio::{
     io::{ReadHalf, WriteHalf},
     net::TcpStream,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
+    task::AbortHandle,
     time::{self, Instant},
 };
 
@@ -194,6 +197,7 @@ fn classify_phone_frame(frame: &Frame) -> PhoneFrame {
         Frame::Phone(PhoneEvent::RemoteVideoMode { view_id, media }) => {
             PhoneFrame::RemoteMode(*view_id, *media)
         }
+        Frame::Phone(PhoneEvent::GrantsChanged { .. }) => PhoneFrame::NotAllowed("GrantsChanged"),
         Frame::Phone(
             PhoneEvent::RemoteViewFrame(_)
             | PhoneEvent::RemoteViewFrameChunk { .. }
@@ -230,6 +234,7 @@ impl LocalHello {
             PHONE_WINDOW_VIEW_CHUNKS_EXTENSION.to_string(),
             PHONE_WINDOW_GESTURES_EXTENSION.to_string(),
             PHONE_WINDOW_TYPING_EXTENSION.to_string(),
+            PHONE_GRANTS_EXTENSION.to_string(),
         ];
         if crate::phone_remote_video::available() {
             extensions.push(PHONE_WINDOW_VIDEO_EXTENSION.to_string());
@@ -296,12 +301,85 @@ pub(crate) enum PhoneRequest {
         fingerprint: String,
         direction: Option<AudioDirection>,
     },
+    /// `phone-grants`: one phone's grants, by name or key fingerprint.
+    Grants {
+        target: String,
+        reply: oneshot::Sender<Option<PhoneGrants>>,
+    },
+    /// `peer-grants`: one computer's grants, by name or key fingerprint.
+    PeerGrants {
+        target: String,
+        reply: oneshot::Sender<Option<PhoneGrants>>,
+    },
+    /// `phone-grant`: turn one of a phone's grants on or off. `expected` is
+    /// the key the caller resolved the phone to; a different pin is refused.
+    SetGrant {
+        target: String,
+        expected: Option<String>,
+        grant: String,
+        enabled: bool,
+        reply: oneshot::Sender<GrantOutcome>,
+    },
+    /// `peer-grant`: the same for a paired computer. Computers have no live
+    /// grant-gated features yet, so this only changes the pin.
+    SetPeerGrant {
+        target: String,
+        expected: Option<String>,
+        grant: String,
+        enabled: bool,
+        reply: oneshot::Sender<GrantOutcome>,
+    },
+    /// Internal: a revocation's sessions have finished their cleanup (or were
+    /// stopped), so the change can be saved and reported.
+    RevocationSettled {
+        name: String,
+        grant: String,
+        cleanup: Result<(), String>,
+        reply: oneshot::Sender<GrantOutcome>,
+    },
 }
+
+/// A device's grants, for `phone-grants` and `peer-grants`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PhoneGrants {
+    pub name: String,
+    pub fingerprint: String,
+    pub connected: bool,
+    /// Every grant a phone can hold, and whether this one holds it.
+    pub grants: Vec<(String, bool)>,
+}
+
+/// The result of changing a grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GrantOutcome {
+    /// Done and saved. A warning means the save's durability is unconfirmed.
+    Ok {
+        warning: Option<String>,
+    },
+    /// Revoked for this run, but the saved setting couldn't be updated.
+    RevokedNotSaved(String),
+    NotFound,
+    /// The device was paired again with another key since it was looked up.
+    PinChanged,
+    Error(String),
+}
+
+/// How long a session has to stop a revoked feature, and then to exit once
+/// it's cancelled for missing that deadline.
+const REVOKE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const REVOKE_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Work for one phone's session.
 #[derive(Debug)]
 enum PhoneCommand {
     Audio(Option<AudioDirection>),
+    /// The phone's grants changed. `done` is answered once anything revoked
+    /// has stopped and its queued work is gone.
+    Grants {
+        phone: PinnedPhone,
+        generation: u64,
+        done: Option<oneshot::Sender<()>>,
+    },
 }
 
 pub(crate) struct PairingOffer {
@@ -336,6 +414,10 @@ struct SessionContext {
     accepts_remote_video: bool,
     /// The phone can switch video views between Text and Media mode.
     accepts_video_modes: bool,
+    /// The phone takes `GrantsChanged` rather than reconnecting.
+    accepts_grants: bool,
+    /// The receiver's grant generation when this session was admitted.
+    grant_generation: u64,
     remote_owner: Arc<tokio::sync::Mutex<()>>,
     tray: Option<ReceiverTrayHandle>,
 }
@@ -392,6 +474,9 @@ struct RunningPhone {
     name: String,
     pairing: bool,
     commands: mpsc::UnboundedSender<PhoneCommand>,
+    /// Closed once the session's task has stopped, however it stopped.
+    exited: watch::Receiver<()>,
+    abort: AbortHandle,
     task: AbortOnDropTask,
 }
 
@@ -413,6 +498,11 @@ pub(crate) struct PhoneSessions {
     requests_tx: mpsc::UnboundedSender<PhoneRequest>,
     requests_rx: mpsc::UnboundedReceiver<PhoneRequest>,
     tray: Option<ReceiverTrayHandle>,
+    /// Bumped on every grant change; sessions report it to the phone.
+    grant_generation: u64,
+    /// Makes grant saves fail here, for tests.
+    #[cfg(test)]
+    save_fault: Option<edge_crypto::SaveFault>,
 }
 
 impl PhoneSessions {
@@ -439,7 +529,19 @@ impl PhoneSessions {
             requests_tx,
             requests_rx,
             tray: None,
+            grant_generation: 0,
+            #[cfg(test)]
+            save_fault: None,
         }
+    }
+
+    /// Saves the pins after a grant change.
+    async fn save_grants(&self, pins: &PinStore, pins_path: &Path) -> edge_crypto::Result<()> {
+        #[cfg(test)]
+        if let Some(fault) = self.save_fault {
+            return pins.save_with_fault(pins_path, fault).await;
+        }
+        pins.save(pins_path).await
     }
 
     /// Shows connected phones in the tray and takes audio requests from it.
@@ -566,11 +668,16 @@ impl PhoneSessions {
                 && crate::phone_remote_video::available(),
             accepts_video_modes: advertises(PHONE_WINDOW_VIDEO_MODES_EXTENSION)
                 && crate::phone_remote_video::available(),
+            accepts_grants: advertises(PHONE_GRANTS_EXTENSION),
+            grant_generation: self.grant_generation,
             remote_owner: self.remote_owner.clone(),
             tray: self.tray.clone(),
         };
         let (commands, commands_rx) = mpsc::unbounded_channel();
+        let (exited_tx, exited) = watch::channel(());
         let task = tokio::spawn(async move {
+            // Dropped when the task ends or is aborted, closing `exited`.
+            let _exited = exited_tx;
             let name = context.name.clone();
             let tray = context.tray.clone();
             let fingerprint = context.fingerprint.clone();
@@ -592,6 +699,8 @@ impl PhoneSessions {
                 name,
                 pairing,
                 commands,
+                exited,
+                abort: task.abort_handle(),
                 task: AbortOnDropTask(task),
             },
         );
@@ -699,7 +808,283 @@ impl PhoneSessions {
                     running.commands.send(PhoneCommand::Audio(direction)).ok();
                 }
             }
+            PhoneRequest::Grants { target, reply } => {
+                let grants = resolve_phone(pins, &target).map(|(name, pinned)| PhoneGrants {
+                    connected: self.connected().any(|connected| connected == name),
+                    fingerprint: pinned.fingerprint.clone(),
+                    grants: all_grant_names()
+                        .map(|grant| {
+                            let held = pinned.grant_names().contains(&grant);
+                            (grant, held)
+                        })
+                        .collect(),
+                    name,
+                });
+                reply.send(grants).ok();
+            }
+            PhoneRequest::PeerGrants { target, reply } => {
+                let peer = pins
+                    .peers
+                    .get_key_value(&target)
+                    .map(|(name, peer)| (name.as_str(), peer))
+                    .or_else(|| pins.peer_by_fingerprint(&target));
+                let grants = peer.map(|(name, peer)| PhoneGrants {
+                    name: name.to_string(),
+                    fingerprint: peer.fingerprint.clone(),
+                    connected: false,
+                    grants: PEER_GRANTS
+                        .iter()
+                        .map(|grant| (grant.to_string(), peer.allows(grant)))
+                        .collect(),
+                });
+                reply.send(grants).ok();
+            }
+            PhoneRequest::SetGrant {
+                target,
+                expected,
+                grant,
+                enabled,
+                reply,
+            } => {
+                self.set_phone_grant(
+                    &target,
+                    expected.as_deref(),
+                    &grant,
+                    enabled,
+                    reply,
+                    pins,
+                    pins_path,
+                )
+                .await;
+            }
+            PhoneRequest::SetPeerGrant {
+                target,
+                expected,
+                grant,
+                enabled,
+                reply,
+            } => {
+                let outcome = self
+                    .set_peer_grant(
+                        &target,
+                        expected.as_deref(),
+                        &grant,
+                        enabled,
+                        pins,
+                        pins_path,
+                    )
+                    .await;
+                reply.send(outcome).ok();
+            }
+            PhoneRequest::RevocationSettled {
+                name,
+                grant,
+                cleanup,
+                reply,
+            } => {
+                self.reap_stopped_sessions().await;
+                let saved = self.save_grants(pins, pins_path).await;
+                let outcome = match (cleanup, saved) {
+                    (Err(error), _) => GrantOutcome::Error(error),
+                    (Ok(()), Ok(())) => GrantOutcome::Ok { warning: None },
+                    (Ok(()), Err(error)) if error.file_replaced() => GrantOutcome::Ok {
+                        warning: Some(error.to_string()),
+                    },
+                    (Ok(()), Err(error)) => GrantOutcome::RevokedNotSaved(error.to_string()),
+                };
+                append_portable_log(
+                    &self.log_path,
+                    format!("revoked {grant} for phone {name}: {outcome:?}"),
+                );
+                reply.send(outcome).ok();
+            }
         }
+    }
+
+    /// Turns a phone's grant on or off. A grant is saved, then applied; a
+    /// revocation is applied first and saved once the phone's session has
+    /// stopped the feature, so a failed save can't leave it running.
+    #[allow(clippy::too_many_arguments)]
+    async fn set_phone_grant(
+        &mut self,
+        target: &str,
+        expected: Option<&str>,
+        grant: &str,
+        enabled: bool,
+        reply: oneshot::Sender<GrantOutcome>,
+        pins: &mut PinStore,
+        pins_path: &Path,
+    ) {
+        if !PHONE_GRANTS.contains(&grant) {
+            let known = PHONE_GRANTS.join(", ");
+            reply
+                .send(GrantOutcome::Error(format!(
+                    "phones can't be granted {grant}; use one of: {known}"
+                )))
+                .ok();
+            return;
+        }
+        let Some((name, pinned)) = resolve_phone(pins, target) else {
+            reply.send(GrantOutcome::NotFound).ok();
+            return;
+        };
+        if expected.is_some_and(|expected| expected != pinned.fingerprint) {
+            reply.send(GrantOutcome::PinChanged).ok();
+            return;
+        }
+        if pinned.allows(grant) == enabled {
+            reply.send(GrantOutcome::Ok { warning: None }).ok();
+            return;
+        }
+        let previous = pinned.clone();
+        let fingerprint = previous.fingerprint.clone();
+        let phone = pins.phones.get_mut(&name).expect("resolved above");
+        if enabled {
+            phone.extra_features.insert(grant.to_string());
+        } else {
+            phone.extra_features.remove(grant);
+        }
+        let updated = phone.clone();
+        self.grant_generation += 1;
+        let generation = self.grant_generation;
+
+        if enabled {
+            let warning = match self.save_grants(pins, pins_path).await {
+                Ok(()) => None,
+                Err(error) if error.file_replaced() => Some(error.to_string()),
+                Err(error) => {
+                    pins.phones.insert(name, previous);
+                    reply
+                        .send(GrantOutcome::Error(format!(
+                            "couldn't save the grant: {error}"
+                        )))
+                        .ok();
+                    return;
+                }
+            };
+            self.send_grants(&fingerprint, updated, generation, None);
+            append_portable_log(&self.log_path, format!("granted {grant} to phone {name}"));
+            reply.send(GrantOutcome::Ok { warning }).ok();
+            return;
+        }
+
+        // Revoking: already off in the pins (and so for any new session);
+        // now the running session stops it, then the change is saved.
+        let (done, acknowledged) = oneshot::channel();
+        let stopping = self.send_grants(&fingerprint, updated, generation, Some(done));
+        let requests = self.requests_tx.clone();
+        let grant = grant.to_string();
+        tokio::spawn(async move {
+            let cleanup = match stopping {
+                Some((abort, exited)) => settle_revocation(acknowledged, abort, exited).await,
+                None => Ok(()),
+            };
+            requests
+                .send(PhoneRequest::RevocationSettled {
+                    name,
+                    grant,
+                    cleanup,
+                    reply,
+                })
+                .ok();
+        });
+    }
+
+    /// Tells a phone's running session about its new grants. Returns how to
+    /// stop it and see it exit, if one is running.
+    fn send_grants(
+        &self,
+        fingerprint: &str,
+        phone: PinnedPhone,
+        generation: u64,
+        done: Option<oneshot::Sender<()>>,
+    ) -> Option<(AbortHandle, watch::Receiver<()>)> {
+        let running = self
+            .sessions
+            .get(fingerprint)
+            .filter(|running| !running.task.0.is_finished())?;
+        // A closed channel means the session is ending; the caller waits
+        // for that instead of an acknowledgement.
+        let _ = running.commands.send(PhoneCommand::Grants {
+            phone,
+            generation,
+            done,
+        });
+        Some((running.abort.clone(), running.exited.clone()))
+    }
+
+    /// Forgets sessions whose task has stopped, including ones cancelled for
+    /// missing a revocation deadline, which never reported leaving.
+    async fn reap_stopped_sessions(&mut self) {
+        let stopped: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, running)| running.task.0.is_finished())
+            .map(|(fingerprint, _)| fingerprint.clone())
+            .collect();
+        for fingerprint in stopped {
+            self.sessions.remove(&fingerprint);
+            if let Some(tray) = &self.tray {
+                tray.phone_disconnected(fingerprint).await;
+            }
+        }
+    }
+
+    /// Turns a computer's grant on or off. Nothing running uses computer
+    /// grants yet, so this only changes the pin; a revocation that can't be
+    /// saved still holds for this run.
+    async fn set_peer_grant(
+        &mut self,
+        target: &str,
+        expected: Option<&str>,
+        grant: &str,
+        enabled: bool,
+        pins: &mut PinStore,
+        pins_path: &Path,
+    ) -> GrantOutcome {
+        if !PEER_GRANTS.contains(&grant) {
+            let known = PEER_GRANTS.join(", ");
+            return GrantOutcome::Error(format!(
+                "computers can't be granted {grant}; use one of: {known}"
+            ));
+        }
+        let name = if pins.peers.contains_key(target) {
+            target.to_string()
+        } else if let Some((name, _)) = pins.peer_by_fingerprint(target) {
+            name.to_string()
+        } else {
+            return GrantOutcome::NotFound;
+        };
+        let peer = pins.peers.get_mut(&name).expect("resolved above");
+        if expected.is_some_and(|expected| expected != peer.fingerprint) {
+            return GrantOutcome::PinChanged;
+        }
+        if peer.allows(grant) == enabled {
+            return GrantOutcome::Ok { warning: None };
+        }
+        let previous = peer.clone();
+        if enabled {
+            peer.features.insert(grant.to_string());
+        } else {
+            peer.features.remove(grant);
+        }
+        let outcome = match self.save_grants(pins, pins_path).await {
+            Ok(()) => GrantOutcome::Ok { warning: None },
+            Err(error) if error.file_replaced() => GrantOutcome::Ok {
+                warning: Some(error.to_string()),
+            },
+            Err(error) if enabled => {
+                pins.peers.insert(name.clone(), previous);
+                GrantOutcome::Error(format!("couldn't save the grant: {error}"))
+            }
+            Err(error) => GrantOutcome::RevokedNotSaved(error.to_string()),
+        };
+        let action = if enabled { "granted" } else { "revoked" };
+        append_portable_log(
+            &self.log_path,
+            format!("{action} {grant} for computer {name}: {outcome:?}"),
+        );
+        outcome
     }
 
     async fn pair(
@@ -720,7 +1105,7 @@ impl PhoneSessions {
         // One pin per phone key: drop any older entry under another name.
         pins.phones
             .retain(|_, pinned| pinned.fingerprint != fingerprint);
-        pins.pin_phone(name, fingerprint, PhoneFeature::all());
+        pins.pin_phone(name, PinnedPhone::new_pairing(fingerprint));
         if let Err(error) = pins.save(pins_path).await {
             pins.phones = previous;
             append_portable_log(
@@ -793,6 +1178,50 @@ impl PhoneSessions {
             .filter(|running| !running.pairing && !running.task.0.is_finished())
             .map(|running| running.name.as_str())
     }
+}
+
+/// The phone pinned under this name, or else with this key fingerprint.
+fn resolve_phone<'a>(pins: &'a PinStore, target: &str) -> Option<(String, &'a PinnedPhone)> {
+    pins.phone(target)
+        .map(|pinned| (target.to_string(), pinned))
+        .or_else(|| {
+            pins.phone_by_fingerprint(target)
+                .map(|(name, pinned)| (name.to_string(), pinned))
+        })
+}
+
+/// Every grant a phone can hold, by name.
+fn all_grant_names() -> impl Iterator<Item = String> {
+    PhoneFeature::all()
+        .into_iter()
+        .map(|feature| feature.name().to_string())
+        .chain(PHONE_GRANTS.iter().map(|grant| grant.to_string()))
+}
+
+/// Waits for a session to finish a revocation. A session that doesn't
+/// acknowledge in time is cancelled, and this waits for it to stop, so
+/// nothing for the revoked feature can still be running when it returns.
+async fn settle_revocation(
+    acknowledged: oneshot::Receiver<()>,
+    abort: AbortHandle,
+    mut exited: watch::Receiver<()>,
+) -> Result<(), String> {
+    match time::timeout(REVOKE_ACK_TIMEOUT, acknowledged).await {
+        Ok(Ok(())) => return Ok(()),
+        // The session ended without acknowledging; make sure it has stopped.
+        Ok(Err(_)) => abort.abort(),
+        Err(_) => {
+            tracing::warn!("phone session didn't stop a revoked feature in time; cancelling it");
+            abort.abort();
+        }
+    }
+    let stopped = async { while exited.changed().await.is_ok() {} };
+    time::timeout(REVOKE_EXIT_TIMEOUT, stopped)
+        .await
+        .map_err(|_| {
+            tracing::error!("cancelled phone session did not stop; this is a bug");
+            "the phone's session did not stop".to_string()
+        })
 }
 
 /// Unpinned phones allowed to be mid-pairing at once.
@@ -880,7 +1309,7 @@ async fn run_phone_session(
     let (reader, mut writer) = SecureFrameSession::new(session).split();
     writer.write(&hello).await.context("failed to send Hello")?;
     let (mut frames, _reader_task) = spawn_phone_reader(reader);
-    let phone = match entry {
+    let mut phone = match entry {
         Entry::Pinned(phone) => phone,
         Entry::Pairing => pair_phone(&mut frames, &mut writer, &context).await?,
     };
@@ -889,8 +1318,19 @@ async fn run_phone_session(
             context.fingerprint.clone(),
             context.name.clone(),
             context.accepts_audio_invite,
+            phone.grant_names(),
         )
         .await;
+    }
+    if context.accepts_grants {
+        send(
+            &mut writer,
+            &Frame::Phone(PhoneEvent::GrantsChanged {
+                features: phone.grant_names(),
+                generation: context.grant_generation,
+            }),
+        )
+        .await?;
     }
     let focus_allowed = phone.allowed_features.contains(&PhoneFeature::WindowFocus);
     let mut focus = None;
@@ -989,6 +1429,30 @@ async fn run_phone_session(
                             reason: "stopped on the computer".into(),
                         }))
                         .await?;
+                    }
+                }
+                PhoneCommand::Grants { phone: updated, generation, done } => {
+                    // Features from the closed enum are cached for the whole
+                    // session; a change to those needs a fresh one.
+                    let reconnect = updated.allowed_features != phone.allowed_features
+                        || !context.accepts_grants;
+                    phone = updated;
+                    if let Some(tray) = &context.tray {
+                        tray.phone_grants(context.fingerprint.clone(), phone.grant_names()).await;
+                    }
+                    if !reconnect {
+                        send(&mut writer, &Frame::Phone(PhoneEvent::GrantsChanged {
+                            features: phone.grant_names(),
+                            generation,
+                        }))
+                        .await?;
+                    }
+                    if let Some(done) = done {
+                        done.send(()).ok();
+                    }
+                    if reconnect {
+                        tracing::info!(phone = %context.name, "grants changed; closing so the phone reconnects");
+                        return Ok(());
                     }
                 }
             },
@@ -1310,6 +1774,8 @@ pub(crate) async fn assert_history_failure_keeps_phone_connected(
             accepts_remote_chunks: false,
             accepts_remote_video: false,
             accepts_video_modes: false,
+            accepts_grants: false,
+            grant_generation: 0,
             remote_owner: Arc::default(),
             tray: None,
         };
@@ -1320,6 +1786,7 @@ pub(crate) async fn assert_history_failure_keeps_phone_connected(
             Entry::Pinned(PinnedPhone {
                 fingerprint,
                 allowed_features: PhoneFeature::all(),
+                extra_features: std::collections::BTreeSet::new(),
             }),
             context,
             PhoneTimings::DEFAULT,
@@ -1386,7 +1853,10 @@ mod tests {
 
     fn pins_with_phone(name: &str, fingerprint: &str) -> PinStore {
         let mut pins = PinStore::default();
-        pins.pin_phone(name, fingerprint, PhoneFeature::all());
+        pins.pin_phone(
+            name,
+            PinnedPhone::new(fingerprint, PhoneFeature::all(), BTreeSet::new()),
+        );
         pins
     }
 
@@ -1495,6 +1965,7 @@ mod tests {
         Entry::Pinned(PinnedPhone {
             fingerprint: "phone".to_string(),
             allowed_features: BTreeSet::new(),
+            extra_features: BTreeSet::new(),
         })
     }
 
@@ -1552,6 +2023,8 @@ mod tests {
                 accepts_remote_chunks: false,
                 accepts_remote_video: false,
                 accepts_video_modes: false,
+                accepts_grants: false,
+                grant_generation: 0,
                 remote_owner: Arc::default(),
                 tray: None,
             };
@@ -1740,6 +2213,7 @@ mod tests {
             .send(Ok(PinnedPhone {
                 fingerprint: "phone".to_string(),
                 allowed_features: PhoneFeature::all(),
+                extra_features: BTreeSet::new(),
             }))
             .ok();
         assert_eq!(
@@ -1961,7 +2435,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pins.toml");
         let mut pins = pins_with_phone("Old name", "key-a");
-        pins.pin_phone("Pixel", "old-key", PhoneFeature::all());
+        pins.pin_phone(
+            "Pixel",
+            PinnedPhone::new("old-key", PhoneFeature::all(), BTreeSet::new()),
+        );
         let mut phones = sessions();
         let (token, _paired) = open_pairing(&mut phones, &mut pins, &path).await;
 
@@ -2068,6 +2545,7 @@ mod tests {
             Entry::Pinned(PinnedPhone {
                 fingerprint: "phone".into(),
                 allowed_features: BTreeSet::from([PhoneFeature::WindowFocus]),
+                extra_features: BTreeSet::new(),
             }),
             true,
         )
@@ -2148,6 +2626,7 @@ mod tests {
             Entry::Pinned(PinnedPhone {
                 fingerprint: "phone".into(),
                 allowed_features: BTreeSet::from([PhoneFeature::RemoteView]),
+                extra_features: BTreeSet::new(),
             }),
             false,
             true,
@@ -2180,5 +2659,319 @@ mod tests {
             })),
             PhoneFrame::NotAllowed(_)
         ));
+    }
+
+    // ---- Live grants ----
+
+    /// A pinned phone with a running session that speaks `phone-grants-v1`.
+    struct GrantHarness {
+        phones: PhoneSessions,
+        pins: PinStore,
+        path: PathBuf,
+        phone: NoiseSession<TcpStream>,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn start_grant_session(extra: &[&str], accepts_grants: bool) -> GrantHarness {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins.toml");
+        let phone_identity = IdentityKey::generate().unwrap();
+        let fingerprint = phone_identity.fingerprint();
+        let mut pins = PinStore::default();
+        pins.pin_phone(
+            "Pixel",
+            PinnedPhone::new(
+                fingerprint.clone(),
+                PhoneFeature::legacy(),
+                extra.iter().map(|grant| grant.to_string()).collect(),
+            ),
+        );
+        pins.save(&path).await.unwrap();
+        let mut phones = sessions();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let receiver_identity = IdentityKey::generate().unwrap();
+        let accept = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let (session, _) = accept_noise_session(stream, &receiver_identity)
+                .await
+                .unwrap();
+            (session, peer)
+        });
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut phone, _) = initiate_noise_session(stream, &phone_identity, None)
+            .await
+            .unwrap();
+        let (session, peer) = accept.await.unwrap();
+        let mut extensions = vec![HYPR_PHONE_EXTENSION.to_string()];
+        if accepts_grants {
+            extensions.push(PHONE_GRANTS_EXTENSION.to_string());
+        }
+        phones.start(
+            session,
+            peer,
+            "Pixel".into(),
+            fingerprint,
+            &extensions,
+            &pins,
+        );
+        assert!(matches!(
+            read_secure_frame(&mut phone).await.unwrap(),
+            Frame::Hello(_)
+        ));
+        GrantHarness {
+            phones,
+            pins,
+            path,
+            phone,
+            _dir: dir,
+        }
+    }
+
+    /// The next frame that isn't a receiver ping.
+    async fn next_event(phone: &mut NoiseSession<TcpStream>) -> Frame {
+        loop {
+            let frame = time::timeout(Duration::from_secs(5), read_secure_frame(phone))
+                .await
+                .expect("a frame from the receiver")
+                .unwrap();
+            if !matches!(frame, Frame::Heartbeat(_)) {
+                return frame;
+            }
+        }
+    }
+
+    fn granted(frame: Frame) -> (Vec<String>, u64) {
+        match frame {
+            Frame::Phone(PhoneEvent::GrantsChanged {
+                features,
+                generation,
+            }) => (features, generation),
+            other => panic!("expected GrantsChanged, got {other:?}"),
+        }
+    }
+
+    impl GrantHarness {
+        /// Sends a grant change and runs the receiver loop until it's answered.
+        async fn set(
+            &mut self,
+            grant: &str,
+            enabled: bool,
+            expected: Option<&str>,
+        ) -> GrantOutcome {
+            let (reply, mut outcome) = oneshot::channel();
+            self.phones
+                .handle_request(
+                    PhoneRequest::SetGrant {
+                        target: "Pixel".into(),
+                        expected: expected.map(str::to_string),
+                        grant: grant.into(),
+                        enabled,
+                        reply,
+                    },
+                    &mut self.pins,
+                    &self.path,
+                )
+                .await;
+            loop {
+                if let Ok(outcome) = outcome.try_recv() {
+                    return outcome;
+                }
+                let request = time::timeout(Duration::from_secs(15), self.phones.next_request())
+                    .await
+                    .expect("the revocation settles");
+                self.phones
+                    .handle_request(request, &mut self.pins, &self.path)
+                    .await;
+            }
+        }
+
+        async fn saved(&self) -> PinnedPhone {
+            PinStore::load_or_default(&self.path)
+                .await
+                .unwrap()
+                .phone("Pixel")
+                .cloned()
+                .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_legacy_pin_is_granted_media_while_connected() {
+        let mut harness = start_grant_session(&[], true).await;
+        let (features, generation) = granted(next_event(&mut harness.phone).await);
+        assert!(!features.contains(&"media".to_string()));
+        assert_eq!(generation, 0);
+
+        let outcome = harness.set("media", true, None).await;
+        assert_eq!(outcome, GrantOutcome::Ok { warning: None });
+        let (features, generation) = granted(next_event(&mut harness.phone).await);
+        assert!(features.contains(&"media".to_string()));
+        assert_eq!(generation, 1);
+        assert!(harness.saved().await.allows("media"));
+    }
+
+    #[tokio::test]
+    async fn off_then_on_still_runs_the_revocation_first() {
+        let mut harness = start_grant_session(&["media"], true).await;
+        granted(next_event(&mut harness.phone).await);
+
+        // Queue both before the session handles either.
+        let (off_reply, off) = oneshot::channel();
+        harness
+            .phones
+            .handle_request(
+                PhoneRequest::SetGrant {
+                    target: "Pixel".into(),
+                    expected: None,
+                    grant: "media".into(),
+                    enabled: false,
+                    reply: off_reply,
+                },
+                &mut harness.pins,
+                &harness.path,
+            )
+            .await;
+        assert_eq!(
+            harness.set("media", true, None).await,
+            GrantOutcome::Ok { warning: None }
+        );
+        let (first, first_generation) = granted(next_event(&mut harness.phone).await);
+        let (second, second_generation) = granted(next_event(&mut harness.phone).await);
+        assert!(!first.contains(&"media".to_string()), "revoked first");
+        assert!(second.contains(&"media".to_string()));
+        assert!(first_generation < second_generation);
+
+        let request = harness.phones.next_request().await;
+        harness
+            .phones
+            .handle_request(request, &mut harness.pins, &harness.path)
+            .await;
+        assert_eq!(off.await.unwrap(), GrantOutcome::Ok { warning: None });
+        assert!(
+            harness.saved().await.allows("media"),
+            "the later grant wins"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_phone_is_closed_on_a_grant_change() {
+        let mut harness = start_grant_session(&["media"], false).await;
+        assert_eq!(
+            harness.set("media", false, None).await,
+            GrantOutcome::Ok { warning: None }
+        );
+        let closed = time::timeout(Duration::from_secs(5), async {
+            loop {
+                match read_secure_frame(&mut harness.phone).await {
+                    Ok(Frame::Heartbeat(_)) => {}
+                    Ok(other) => panic!("an old phone got {other:?}"),
+                    Err(_) => break,
+                }
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "the session closes so the phone reconnects");
+        assert!(!harness.saved().await.allows("media"));
+    }
+
+    #[tokio::test]
+    async fn a_replaced_pin_is_not_edited() {
+        let mut harness = start_grant_session(&[], true).await;
+        assert_eq!(
+            harness.set("media", true, Some("someone-else")).await,
+            GrantOutcome::PinChanged
+        );
+        assert!(!harness.pins.phone("Pixel").unwrap().allows("media"));
+        assert_eq!(
+            harness.set("teleport", true, None).await,
+            GrantOutcome::Error(
+                "phones can't be granted teleport; use one of: media, files".into()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn save_failures_fail_closed() {
+        let mut harness = start_grant_session(&["files"], true).await;
+        granted(next_event(&mut harness.phone).await);
+        harness.phones.save_fault = Some(edge_crypto::SaveFault::BeforeRename);
+
+        // A grant that can't be saved changes nothing.
+        let outcome = harness.set("media", true, None).await;
+        assert!(matches!(outcome, GrantOutcome::Error(_)), "{outcome:?}");
+        assert!(!harness.pins.phone("Pixel").unwrap().allows("media"));
+
+        // A revocation that can't be saved still holds for this run.
+        let outcome = harness.set("files", false, None).await;
+        assert!(
+            matches!(outcome, GrantOutcome::RevokedNotSaved(_)),
+            "{outcome:?}"
+        );
+        let (features, _) = granted(next_event(&mut harness.phone).await);
+        assert!(!features.contains(&"files".to_string()));
+        assert!(!harness.pins.phone("Pixel").unwrap().allows("files"));
+        assert!(
+            harness.saved().await.allows("files"),
+            "the old file is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_save_that_replaced_the_file_is_applied_with_a_warning() {
+        let mut harness = start_grant_session(&["files"], true).await;
+        granted(next_event(&mut harness.phone).await);
+        harness.phones.save_fault = Some(edge_crypto::SaveFault::DirectorySync);
+
+        let granted_outcome = harness.set("media", true, None).await;
+        assert!(matches!(
+            granted_outcome,
+            GrantOutcome::Ok { warning: Some(_) }
+        ));
+        let revoked_outcome = harness.set("files", false, None).await;
+        assert!(matches!(
+            revoked_outcome,
+            GrantOutcome::Ok { warning: Some(_) }
+        ));
+
+        // Live state, the reports and a reload after a restart all agree.
+        let live = harness.pins.phone("Pixel").unwrap().clone();
+        assert!(live.allows("media") && !live.allows("files"));
+        assert_eq!(harness.saved().await, live);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_never_acknowledges_is_stopped_before_the_revocation_returns() {
+        let (exited_tx, exited) = watch::channel(());
+        let stuck = tokio::spawn(async move {
+            let _exited = exited_tx;
+            std::future::pending::<()>().await;
+        });
+        let (_done, acknowledged) = oneshot::channel::<()>();
+        let result = settle_revocation(acknowledged, stuck.abort_handle(), exited).await;
+        assert_eq!(result, Ok(()));
+        assert!(stuck.is_finished(), "the session task has stopped");
+    }
+
+    #[tokio::test]
+    async fn revocations_never_race_admission() {
+        // Admission and grant changes both run on the receiver loop, so a
+        // session admitted after a revocation starts without the grant.
+        for _ in 0..20 {
+            let mut harness = start_grant_session(&["media"], true).await;
+            granted(next_event(&mut harness.phone).await);
+            harness.set("media", false, None).await;
+            assert!(!harness.pins.phone("Pixel").unwrap().allows("media"));
+            match admit_phone(
+                &harness.pins,
+                "Pixel",
+                &harness.pins.phone("Pixel").unwrap().fingerprint,
+                false,
+            ) {
+                PhoneAdmission::Accept(phone) => assert!(!phone.allows("media")),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 }

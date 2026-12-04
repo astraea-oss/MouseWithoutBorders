@@ -59,6 +59,10 @@ pub const PHONE_WINDOW_TYPING_EXTENSION: &str = "phone-window-typing-v1";
 /// Both peers, with [`PHONE_WINDOW_VIDEO_EXTENSION`]: the phone can switch a
 /// video view between Text and Media mode ([`PhoneEvent::RemoteVideoMode`]).
 pub const PHONE_WINDOW_VIDEO_MODES_EXTENSION: &str = "phone-window-video-modes-v1";
+/// Both peers: the receiver reports the phone's grants with
+/// [`PhoneEvent::GrantsChanged`] at admission and after every change, instead
+/// of closing the session so the phone reconnects.
+pub const PHONE_GRANTS_EXTENSION: &str = "phone-grants-v1";
 /// One encoded video frame, after reassembly (a keyframe of a large window).
 pub const REMOTE_VIDEO_MAX_FRAME: usize = 2 * 1024 * 1024;
 
@@ -303,6 +307,13 @@ pub enum PhoneEvent {
     RemoteVideoMode {
         view_id: u64,
         media: bool,
+    },
+    /// Receiver → phone, with [`PHONE_GRANTS_EXTENSION`]: everything this phone
+    /// may now use, by name (`clipboard`, `media`, …). Sent at admission and
+    /// after each change; `generation` only grows within a receiver's run.
+    GrantsChanged {
+        features: Vec<String>,
+        generation: u64,
     },
 }
 

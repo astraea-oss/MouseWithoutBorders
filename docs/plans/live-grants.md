@@ -1,6 +1,8 @@
 # Live device grants (shared prerequisite)
 
-Status: outline, reviewed over five rounds (2026-11-27); ready for M0. Not implemented.
+Status: implemented (2026-12-04) on `feature/media-remote-and-file-transfer`;
+see [Implementation notes](#implementation-notes). Media and files cleanup
+hooks arrive with those features.
 Required by [media remote](media-remote.md) M1 and
 [file transfer](file-transfer.md) M1.
 
@@ -160,3 +162,43 @@ Each feature plan defines its cleanup:
 - A command whose expected fingerprint no longer matches the pin returns
   `pin-changed`.
 - The downgrade fixture described above.
+
+## Implementation notes
+
+Built as planned, with these choices:
+
+- **The authority is the receiver loop.** It already owns the `PinStore` and
+  handles every pairing, unpairing and admission one request at a time
+  (`PhoneSessions::handle_request`), so grant changes join that queue rather
+  than adding a second owner. Admission and revocation are therefore
+  serialized without a separate lock. Waiting for a session's acknowledgement
+  runs on a spawned task, which reports back with an internal
+  `RevocationSettled` request, so a slow phone never blocks the loop.
+- **Revocation order.** The in-memory pin loses the grant first, so any
+  session admitted from then on starts without it. The running session gets
+  `PhoneCommand::Grants` and acknowledges after its cleanup. Then the pins
+  are saved. If another save (a pairing, say) happens in between, it writes
+  the revocation early, which is still fail-closed.
+- **Command channel.** Session commands use the existing unbounded channel:
+  it can't be full, so delivery never waits, and commands stay in order, so an
+  off-then-on is never coalesced. The single 5 s deadline covers the
+  acknowledgement.
+- **Session exit.** Each session task holds a `watch` sender that closes
+  when the task ends or is aborted. A session that misses the deadline is
+  aborted, and the command waits (up to 5 s more) for that close. Session
+  workers are owned by the session future, so they stop with it.
+- **Enum grants.** A change to the old `allowed_features` set (not possible
+  through these commands, but handled) closes the session, because those are
+  cached for the session's lifetime.
+- **Downgrade fixture.** The test embeds the last release's pin structs
+  instead of building that release as a git dependency. It checks the same
+  thing: the old structs load a new file, their rewrite drops the string
+  grants, and the new binary reloads the result.
+- **CLI.** `edge-receiver-linux phone-grants <device>`,
+  `phone-grant <device> <media|files> <on|off>` and
+  `peer-grant <device> files <on|off>`. The CLI first resolves and prints the
+  device and fingerprint, then sends the change with that fingerprint as the
+  expected key. On the socket the device name comes last, because names can
+  contain spaces.
+- **Tray.** Each connected phone's row is a submenu with **Media controls**
+  and **File transfer** checkboxes.

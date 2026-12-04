@@ -71,6 +71,8 @@ struct TrayPhone {
     audio: Option<AudioDirection>,
     /// The phone takes `AudioInvite`, so audio can be sent to it from here.
     accepts_audio_invite: bool,
+    /// What the phone may use, by grant name.
+    grants: Vec<String>,
 }
 
 /// What the tray shows, published on every change for the settings window,
@@ -352,6 +354,7 @@ impl ReceiverTrayHandle {
         fingerprint: String,
         name: String,
         accepts_audio_invite: bool,
+        grants: Vec<String>,
     ) {
         self.update(move |tray| {
             tray.phones.retain(|phone| phone.fingerprint != fingerprint);
@@ -361,6 +364,7 @@ impl ReceiverTrayHandle {
                 round_trip: None,
                 audio: None,
                 accepts_audio_invite,
+                grants,
             });
             tray.phones.sort_by(|a, b| a.name.cmp(&b.name));
         })
@@ -380,6 +384,15 @@ impl ReceiverTrayHandle {
         self.update(move |tray| {
             if let Some(phone) = tray.phone_mut(&fingerprint) {
                 phone.audio = audio;
+            }
+        })
+        .await;
+    }
+
+    pub async fn phone_grants(&self, fingerprint: String, grants: Vec<String>) {
+        self.update(move |tray| {
+            if let Some(phone) = tray.phone_mut(&fingerprint) {
+                phone.grants = grants;
             }
         })
         .await;
@@ -552,12 +565,34 @@ impl ksni::Tray for ReceiverTray {
         ];
         items.extend(self.phones.iter().map(|phone| {
             let line = phone_line(phone);
-            StandardItem {
+            let mut submenu: Vec<ksni::MenuItem<Self>> = vec![
+                StandardItem {
+                    label: "Settings…".to_string(),
+                    activate: Box::new(|tray: &mut Self| {
+                        let _ = tray.command_tx.send(TrayCommand::OpenSettings);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+            ];
+            submenu.extend(GRANT_CHECKBOXES.iter().map(|&(grant, label)| {
+                let checked = phone.grants.iter().any(|held| held == grant);
+                let fingerprint = phone.fingerprint.clone();
+                CheckmarkItem {
+                    label: label.to_string(),
+                    checked,
+                    activate: Box::new(move |tray: &mut Self| {
+                        tray.set_phone_grant(&fingerprint, grant, !checked);
+                    }),
+                    ..Default::default()
+                }
+                .into()
+            }));
+            SubMenu {
                 icon_data: tagged_png(menu_icon_png(MenuIcon::Phone), &line),
                 label: line,
-                activate: Box::new(|tray: &mut Self| {
-                    let _ = tray.command_tx.send(TrayCommand::OpenSettings);
-                }),
+                submenu,
                 ..Default::default()
             }
             .into()
@@ -893,6 +928,29 @@ impl ReceiverTray {
         }
     }
 
+    /// Asks the receiver loop to change a grant. The menu updates when the
+    /// session reports the result.
+    fn set_phone_grant(&self, fingerprint: &str, grant: &'static str, enabled: bool) {
+        let Some(requests) = &self.phone_requests else {
+            return;
+        };
+        let (reply, outcome) = tokio::sync::oneshot::channel();
+        let _ = requests.send(PhoneRequest::SetGrant {
+            target: fingerprint.to_string(),
+            expected: Some(fingerprint.to_string()),
+            grant: grant.to_string(),
+            enabled,
+            reply,
+        });
+        tokio::spawn(async move {
+            match outcome.await {
+                Ok(crate::phone::GrantOutcome::Ok { warning: None }) => {}
+                Ok(outcome) => tracing::warn!(grant, ?outcome, "grant change from the tray"),
+                Err(_) => tracing::warn!(grant, "grant change from the tray got no answer"),
+            }
+        });
+    }
+
     fn phone_audio_request(&self, fingerprint: &str, direction: Option<AudioDirection>) {
         if let Some(requests) = &self.phone_requests {
             let _ = requests.send(PhoneRequest::Audio {
@@ -1136,6 +1194,13 @@ fn tagged_png(png: &[u8], label: &str) -> Vec<u8> {
     tagged
 }
 
+/// The grants a phone's tray submenu can switch, until the hyprKvm UI has
+/// its own permission controls.
+const GRANT_CHECKBOXES: [(&str, &str); 2] = [
+    (edge_crypto::GRANT_MEDIA, "Media controls"),
+    (edge_crypto::GRANT_FILES, "File transfer"),
+];
+
 fn phone_line(phone: &TrayPhone) -> String {
     match phone.round_trip {
         Some(round_trip) => format!("{} · {}", phone.name, format_round_trip(round_trip)),
@@ -1272,6 +1337,7 @@ mod tests {
             round_trip: Some(Duration::from_millis(38)),
             audio: None,
             accepts_audio_invite,
+            grants: Vec::new(),
         });
         received
     }
@@ -1304,7 +1370,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join(" | "),
                 ksni::MenuItem::Separator => "---".to_string(),
-                ksni::MenuItem::SubMenu(_) => "submenu".to_string(),
+                ksni::MenuItem::SubMenu(item) => item.label.clone(),
             })
             .collect()
     }
@@ -1551,5 +1617,54 @@ mod tests {
         tray.kvm_input_active = false;
         tray.role_switching = true;
         assert!(tray.status().remote_input_busy);
+    }
+
+    #[test]
+    fn phone_submenu_offers_grant_checkboxes_that_request_changes() {
+        let (mut tray, _commands) = test_tray(TrayState::Connected);
+        let mut requests = with_phone(&mut tray, true);
+        tray.phones[0].grants = vec!["media".to_string()];
+        let menu = tray.menu();
+        let Some(ksni::MenuItem::SubMenu(phone)) = menu.get(1) else {
+            panic!("the phone row is a submenu");
+        };
+        let checks: Vec<(String, bool)> = phone
+            .submenu
+            .iter()
+            .filter_map(|item| match item {
+                ksni::MenuItem::Checkmark(item) => Some((item.label.clone(), item.checked)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            checks,
+            [
+                ("Media controls".to_string(), true),
+                ("File transfer".to_string(), false)
+            ]
+        );
+        let Some(ksni::MenuItem::Checkmark(files)) = phone.submenu.last() else {
+            panic!("file transfer is last");
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            (files.activate)(&mut tray);
+            let Some(PhoneRequest::SetGrant {
+                target,
+                expected,
+                grant,
+                enabled,
+                ..
+            }) = requests.recv().await
+            else {
+                panic!("expected a SetGrant request");
+            };
+            assert_eq!(target, "phone-key");
+            assert_eq!(expected.as_deref(), Some("phone-key"));
+            assert_eq!((grant.as_str(), enabled), ("files", true));
+        });
     }
 }
