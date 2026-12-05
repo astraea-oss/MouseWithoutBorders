@@ -1,7 +1,8 @@
 # File transfer between paired devices
 
-Status: outline, reviewed over five rounds (2026-11-27); ready for M0. Nothing below is
-implemented. Branch: `feature/media-remote-and-file-transfer`.
+Status: M1's edge-kvm half implemented 2026-12-05 (see
+[Implementation notes](#implementation-notes)); HyprMobile's half, the M0
+measurements and the M1 gate are pending. Branch: `feature/media-remote-and-file-transfer`.
 Related: [live grants](live-grants.md) (prerequisite),
 [media remote](media-remote.md).
 
@@ -608,7 +609,7 @@ Each HyprMobile milestone names the edge-kvm commit it requires.
 
 **M1 — engine and a two-ended slice.** Depends on [live grants](live-grants.md).
 
-- [ ] **edge-kvm:**
+- [x] **edge-kvm:**
   - the `edge-files` crate (state machine, sanitising, receipts, partial files
     and resume, quotas);
   - `FrameScheduler` and the writer task in the Linux phone session;
@@ -705,3 +706,51 @@ and p95 input latency within 10 ms of idle.
    device. A "strip location from photos I send" toggle may come later.
 3. **Received files are stored flat**, not in a folder per device. The device
    appears in history.
+
+## Implementation notes
+
+M1, edge-kvm half (2026-12-05):
+
+- **Scheduler.** `edge-protocol::scheduler::FrameScheduler` implements the
+  lanes, the `V C V A V C V F` cycle, bulk after 12 control frames and the
+  clipboard's due override. `ImageTransferSchedule` moved into
+  `edge-protocol` unchanged (re-exported by `edge-clipboard`). Tests check
+  the bounds under full load, with and without inbound traffic.
+  `edge-protocol::outbox::Outbox` is the writer task (10 s write timeout,
+  a full control lane closes the session), generic over a `FrameWrite`
+  trait so hypr-core can reuse it with its own Noise writer.
+- **Revocation** purges queued frames by feature tag (`"media"`, `"files"`)
+  and waits out an in-flight write of that tag, rather than comparing grant
+  generations. It gives the same guarantee: nothing of the feature is written
+  after the session acknowledges.
+- **Phone session.** Every frame goes through the outbox. Remote view frames
+  take the video bulk class, clipboard chunks the clipboard class, artwork
+  the artwork class, and file chunks plus `FileDone` (which must follow the
+  last chunk) the files class. `WindowFocusUpdate` and `MediaState` are
+  latest-value slots. Clipboard code is generic over a `FrameSink`, so PC
+  sessions still write inline.
+- **Sidecars** are the transfer record. The record holds each partial's state
+  (`Partial { started_ms }`), and the partial's file name encodes peer,
+  transfer and index. The record is saved before the partial is created, and
+  orphaned partials are deleted at start-up.
+- **Atomic record writes** live in `edge-files`' `RealStorage` (same barrier
+  as `write_atomic`: temp, fsync, rename, fsync directory) rather than moving
+  `write_atomic` into `edge-common`.
+- **Fault injection.** `MemStorage` models durable versus volatile data and
+  directory entries; `power_loss()` keeps only what an fsync covered. The
+  crash test kills the receiver after *every* storage operation of a
+  transfer, including the first transfer into a missing download directory,
+  restarts, retries, and checks for exactly one correct copy, with an
+  unrelated colliding file never claimed. This covers the six named crash
+  points and every point between them. The manual power-loss run (dm-flakey)
+  is still to do.
+- **A source changing between offers** cancels the whole transfer with
+  `SourceChanged` (the protocol has no per-file cancel). A file whose hash
+  fails is retried from 0 once, then cancels with `SourceChanged`.
+- **Retry across reconnects** is in memory (the hub keeps an unfinished send
+  for the phone for 24 h). Persisting sends across a receiver restart is M4.
+- **Desktop notifications** on offer (ask mode) and completion are plain;
+  Accept/Decline/Open actions (an `ActionInvoked` listener) are M3. Ask mode
+  is answered with `transfer-accept` / `transfer-decline`.
+- **Not yet measured:** `TCP_NOTSENT_LOWAT` is not set yet; it belongs with
+  the M1 gate measurements on the real phone.
