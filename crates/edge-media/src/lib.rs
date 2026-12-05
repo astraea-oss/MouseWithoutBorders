@@ -8,12 +8,17 @@
 
 use std::time::{Duration, Instant};
 
+pub mod artwork;
+pub mod wire;
+
 /// Most players offered to a phone at once.
 pub const MAX_PLAYERS: usize = 8;
 pub const MAX_TITLE_BYTES: usize = 256;
 pub const MAX_ARTIST_BYTES: usize = 256;
 pub const MAX_ALBUM_BYTES: usize = 256;
 pub const MAX_APP_NAME_BYTES: usize = 64;
+/// Most artists kept per track; their text shares [`MAX_ARTIST_BYTES`].
+pub const MAX_ARTISTS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PlaybackStatus {
@@ -81,7 +86,7 @@ impl Metadata {
         let mut budget = MAX_ARTIST_BYTES;
         let mut kept = Vec::new();
         for mut artist in std::mem::take(&mut self.artists) {
-            if budget == 0 {
+            if budget == 0 || kept.len() == MAX_ARTISTS {
                 break;
             }
             truncate_utf8(&mut artist, budget);

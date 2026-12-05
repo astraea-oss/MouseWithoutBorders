@@ -1,14 +1,16 @@
 //! MPRIS players on the session bus, as [`edge_media::PlayerState`]s.
 //!
-//! Ordering is what makes this hard: signals arrive on match-rule streams,
-//! while our own `GetAll`/`Get` replies come back as method returns, so their
-//! relative order is lost once they reach different tasks. Both carry the
-//! sender's serial number, which a D-Bus connection increases with every
-//! message it sends. A signal whose serial is older than the reply we built
-//! the state from is already reflected in that reply and is dropped; newer
-//! signals are applied. That makes per-player initialisation race-free
-//! without per-owner match rules: the signal rules are installed before
-//! anything is read.
+//! Ordering is what makes this hard. The signal match rules are installed
+//! before anything is read, so no change can fall between a read and its
+//! subscription. A player's `GetAll` reply is applied first, then every
+//! signal from that player in arrival order, **including signals sent before
+//! the reply**. Dropping those by serial number looks safe but isn't: a
+//! player can build the reply, then send a change signal from another
+//! thread, then send the reply, so the older serial carries the newer state.
+//! Applying an old signal is harmless instead: every later change produces a
+//! later signal, so the last one applied is always current. `Seeked` follows
+//! the same rule; a `Seeked` older than our last `Position` read also
+//! triggers a fresh read, because `Position` changes without signals.
 //!
 //! The bus daemon itself can't be ordered that way: dbus-broker stamps every
 //! message it sends with serial 0xFFFFFFFF. Discovery instead replays every
@@ -59,7 +61,6 @@ pub(crate) type PlayerId = u64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     /// State changes only.
-    #[allow(dead_code)] // The phone session's lock-screen mode, in M1.
     Background,
     /// Also correct position drift every two seconds.
     Foreground,
@@ -143,9 +144,10 @@ impl MprisHandle {
         answer.await.unwrap_or(false)
     }
 
-    #[allow(dead_code)] // Used by the phone session in M1.
-    pub async fn set_mode(&self, mode: Mode) {
-        self.requests.send(Request::Mode(mode)).await.ok();
+    /// [`Self::set_mode`] from synchronous code, such as a drop guard. A
+    /// full queue drops it; the next change sets the mode again.
+    pub fn try_set_mode(&self, mode: Mode) {
+        self.requests.try_send(Request::Mode(mode)).ok();
     }
 }
 
@@ -155,6 +157,11 @@ pub(crate) async fn spawn(mode: Mode) -> Result<MprisHandle> {
     let connection = Connection::session()
         .await
         .context("no session bus for MPRIS")?;
+    spawn_on(connection, mode).await
+}
+
+/// [`spawn`] on a given bus connection (a private bus, in tests).
+pub(crate) async fn spawn_on(connection: Connection, mode: Mode) -> Result<MprisHandle> {
     let (events_tx, events) = mpsc::unbounded_channel();
 
     // Install both match rules before reading anything, so no change can fall
@@ -216,8 +223,6 @@ struct Player {
     pid: Option<u32>,
     metadata_keys: Vec<String>,
     state: PlayerState,
-    /// Serial of the `GetAll` reply the state was built from.
-    baseline: u32,
     /// Serial of the newest message the position came from.
     position_serial: u32,
     /// Whether the optional writable properties exist.
@@ -463,9 +468,6 @@ impl Watcher {
                     return;
                 };
                 let player = self.players.get_mut(&id).expect("looked up above");
-                if message_serial <= player.baseline {
-                    return;
-                }
                 let now = Instant::now();
                 match interface.as_str() {
                     PLAYER_INTERFACE => {
@@ -495,13 +497,16 @@ impl Watcher {
                     return;
                 };
                 let player = self.players.get_mut(&id).expect("looked up above");
-                if message_serial <= player.position_serial || message_serial <= player.baseline {
+                let Ok(at) = message.body().deserialize::<i64>() else {
                     return;
-                }
-                if let Ok(at) = message.body().deserialize::<i64>() {
-                    player.state.position =
-                        Position::new(micros(at), player.state.position.rate, Instant::now());
+                };
+                player.state.position =
+                    Position::new(micros(at), player.state.position.rate, Instant::now());
+                if message_serial > player.position_serial {
                     player.position_serial = message_serial;
+                } else {
+                    // Older than our last read: that read may be newer.
+                    self.refresh_position(id).await;
                 }
             }
             _ => {}
@@ -557,7 +562,6 @@ impl Watcher {
                 pid,
                 metadata_keys: Vec::new(),
                 state: PlayerState::new(String::new(), Instant::now()),
-                baseline: 0,
                 position_serial: 0,
                 has_shuffle: false,
                 has_loop: false,
@@ -669,8 +673,7 @@ impl Watcher {
         player.has_loop = false;
         player.has_volume = false;
         player.apply(&properties, now);
-        player.baseline = serial(&reply);
-        player.position_serial = player.baseline;
+        player.position_serial = serial(&reply);
         self.selection.observe(&id, player.state.status);
         true
     }
@@ -993,7 +996,6 @@ mod tests {
             pid: None,
             metadata_keys: Vec::new(),
             state: PlayerState::new("Test".into(), Instant::now()),
-            baseline: 0,
             position_serial: 0,
             has_shuffle: false,
             has_loop: false,
@@ -1031,5 +1033,192 @@ mod tests {
         assert!(is_player_name("org.mpris.MediaPlayer2.spotify"));
         assert!(!is_player_name("org.mpris.MediaPlayer2.hyprkvm.phone_1"));
         assert!(!is_player_name("org.mpris.MediaPlayer2"));
+    }
+
+    // ---- Against a fake player on a private bus ----
+
+    use crate::media_test_support::{FakePlayer, FakeState, PrivateBus};
+
+    async fn watch(bus: &PrivateBus, mode: Mode) -> MprisHandle {
+        spawn_on(bus.connect().await, mode).await.unwrap()
+    }
+
+    /// Waits until the snapshot satisfies `done`.
+    async fn wait_for(
+        handle: &MprisHandle,
+        what: &str,
+        done: impl Fn(&Snapshot) -> bool,
+    ) -> Arc<Snapshot> {
+        let mut snapshot = handle.snapshot();
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let current = Arc::clone(&snapshot.borrow_and_update());
+                if done(&current) {
+                    return current;
+                }
+                snapshot.changed().await.unwrap();
+            }
+        })
+        .await;
+        match result {
+            Ok(snapshot) => snapshot,
+            Err(_) => panic!("timed out waiting for {what}: {:#?}", snapshot.borrow()),
+        }
+    }
+
+    fn titles(snapshot: &Snapshot) -> Vec<String> {
+        snapshot
+            .players
+            .iter()
+            .map(|player| player.state.metadata.title.clone())
+            .collect()
+    }
+
+    macro_rules! private_bus {
+        () => {
+            match PrivateBus::start() {
+                Some(bus) => bus,
+                None => {
+                    eprintln!("skipped: dbus-daemon isn't available");
+                    return;
+                }
+            }
+        };
+    }
+
+    #[tokio::test]
+    async fn players_already_running_and_starting_during_discovery_both_appear() {
+        let bus = private_bus!();
+        let _before = FakePlayer::start(&bus, "before", FakeState::default()).await;
+        let (handle, _during) = tokio::join!(watch(&bus, Mode::Background), async {
+            // Same process, so it would merge with `before`: give it a
+            // distinct identity only once `before` is gone below.
+            FakePlayer::start(&bus, "during", FakeState::default()).await
+        });
+        // Both connections belong to this test process, so they are one
+        // player with the other held in reserve.
+        let snapshot = wait_for(&handle, "one player", |s| s.players.len() == 1).await;
+        let first = snapshot.players[0].id;
+        drop(_before);
+        let snapshot = wait_for(&handle, "the reserve to take over", |s| {
+            s.players.len() == 1 && s.players[0].id != first
+        })
+        .await;
+        assert!(snapshot.players[0].bus_name.ends_with("during"));
+    }
+
+    #[tokio::test]
+    async fn two_names_of_one_process_are_one_player() {
+        let bus = private_bus!();
+        let vlc = FakePlayer::start(&bus, "vlc", FakeState::default()).await;
+        let handle = watch(&bus, Mode::Background).await;
+        let _instance = vlc.second_name(&bus, "vlc.instance4242").await;
+        wait_for(&handle, "the first player", |s| s.players.len() == 1).await;
+        // Give the second name time to be seen; it must not add a player.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(handle.snapshot().borrow().players.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pause_during_the_first_read_still_shows_paused_without_more_signals() {
+        let bus = private_bus!();
+        let _player = FakePlayer::start(
+            &bus,
+            "racy",
+            FakeState {
+                pause_during_get_all: true,
+                ..FakeState::default()
+            },
+        )
+        .await;
+        let handle = watch(&bus, Mode::Background).await;
+        wait_for(&handle, "the pause", |s| {
+            s.players
+                .first()
+                .is_some_and(|player| player.state.status == PlaybackStatus::Paused)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_new_owner_of_a_name_is_a_new_player_and_churn_settles() {
+        let bus = private_bus!();
+        let handle = watch(&bus, Mode::Background).await;
+        let mut last = None;
+        for round in 0..3 {
+            let player = FakePlayer::start(
+                &bus,
+                "spotify",
+                FakeState {
+                    title: format!("Round {round}"),
+                    ..FakeState::default()
+                },
+            )
+            .await;
+            let snapshot = wait_for(&handle, "the new owner", |s| {
+                titles(s) == [format!("Round {round}")]
+            })
+            .await;
+            let id = snapshot.players[0].id;
+            assert_ne!(Some(id), last, "a new owner is a new player");
+            last = Some(id);
+            drop(player);
+            wait_for(&handle, "the player to leave", |s| s.players.is_empty()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn commands_reach_the_player_and_stale_seeks_are_refused() {
+        let bus = private_bus!();
+        let player = FakePlayer::start(&bus, "fake", FakeState::default()).await;
+        let handle = watch(&bus, Mode::Background).await;
+        let snapshot = wait_for(&handle, "the player", |s| s.players.len() == 1).await;
+        let id = snapshot.players[0].id;
+        let token = snapshot.players[0].state.track_token;
+
+        handle.command(id, Command::Pause).await.unwrap();
+        wait_for(&handle, "paused", |s| {
+            s.players[0].state.status == PlaybackStatus::Paused
+        })
+        .await;
+
+        handle
+            .command(
+                id,
+                Command::SeekTo {
+                    track_token: token,
+                    position: Duration::from_secs(90),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(player.state().position_us, 90_000_000);
+        wait_for(&handle, "the seek", |s| {
+            s.players[0].state.position.at == Duration::from_secs(90)
+        })
+        .await;
+
+        handle.command(id, Command::Next).await.unwrap();
+        wait_for(&handle, "the next track", |s| {
+            s.players[0].state.track_token != token
+        })
+        .await;
+        assert_eq!(
+            handle
+                .command(
+                    id,
+                    Command::SeekTo {
+                        track_token: token,
+                        position: Duration::from_secs(10),
+                    },
+                )
+                .await,
+            Err(CommandError::TrackChanged)
+        );
+        assert_eq!(player.state().position_us, 0, "the new track wasn't seeked");
+        assert_eq!(
+            handle.command(id + 100, Command::Play).await,
+            Err(CommandError::UnknownPlayer)
+        );
     }
 }

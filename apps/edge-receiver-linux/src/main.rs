@@ -90,13 +90,17 @@ mod clipboard_hub;
 mod control;
 mod control_link;
 mod media_cli;
+mod media_hub;
 mod media_mpris;
+#[cfg(test)]
+mod media_test_support;
 mod notification_hub;
 mod notification_removals;
 mod notification_setup;
 mod notifications;
 mod phone;
 mod phone_audio;
+mod phone_media;
 mod phone_pairing;
 #[cfg(target_os = "linux")]
 mod phone_projection;
@@ -3447,6 +3451,8 @@ async fn start_phone_sessions(
         }),
     );
     phones.set_notification_hub(notifications.hub.clone());
+    // The watcher itself starts when a phone first subscribes.
+    phones.set_media_hub(media_hub::MediaHub::new());
     if notifications.hub.is_some()
         && let Some(shell) = notification_setup::detect_shell()
         && std::fs::read_to_string(&shell)

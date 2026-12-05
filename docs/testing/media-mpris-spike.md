@@ -55,9 +55,10 @@ Branch `feature/media-remote-and-file-transfer`. Plan:
    owner change, and no new player was ever found. Discovery now replays all
    queued owner changes on top of `ListNames`. Each change is absolute and
    applied idempotently, so the replay converges on the true state. Player
-   connections do number their messages (VLC: 10, 11, 12…), so ordering a
-   player's signals against our own `GetAll`/`Get` replies by serial still
-   works. It replaces the per-owner match rules in the plan.
+   connections do number their messages (VLC: 10, 11, 12…). The spike used
+   that to drop a player's signals older than our `GetAll` reply; M1 found
+   that unsafe and now applies every signal after the reply (see the plan's
+   Discovery section).
 2. **One process, several connections.** VLC owns two MPRIS names on two
    connections, which showed up as two identical players. The watcher now
    looks up each connection's process (`GetConnectionUnixProcessID`), keeps

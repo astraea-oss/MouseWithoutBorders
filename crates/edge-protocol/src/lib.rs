@@ -63,6 +63,13 @@ pub const PHONE_WINDOW_VIDEO_MODES_EXTENSION: &str = "phone-window-video-modes-v
 /// [`PhoneEvent::GrantsChanged`] at admission and after every change, instead
 /// of closing the session so the phone reconnects.
 pub const PHONE_GRANTS_EXTENSION: &str = "phone-grants-v1";
+/// Both peers: the phone sees and controls the computer's media players
+/// (`Media*` [`PhoneEvent`]s). Needs the phone's `media` grant.
+pub const MEDIA_REMOTE_EXTENSION: &str = "media-remote-v1";
+/// Artwork chunk payload, like remote view chunks.
+pub const MEDIA_ARTWORK_CHUNK_BYTES: usize = 56 * 1024;
+/// Largest artwork thumbnail.
+pub const MEDIA_ARTWORK_MAX_BYTES: usize = 96 * 1024;
 /// One encoded video frame, after reassembly (a keyframe of a large window).
 pub const REMOTE_VIDEO_MAX_FRAME: usize = 2 * 1024 * 1024;
 
@@ -315,6 +322,153 @@ pub enum PhoneEvent {
         features: Vec<String>,
         generation: u64,
     },
+    /// Phone → receiver, with [`MEDIA_REMOTE_EXTENSION`]: how much media
+    /// state to send. Answered with a [`PhoneEvent::MediaSnapshot`].
+    MediaSubscribe {
+        mode: MediaSubscription,
+    },
+    /// Receiver → phone: every player, after each subscribe and whenever the
+    /// set of players changes. A new `epoch` replaces everything the phone
+    /// holds; anything carrying another epoch is ignored. A `MediaState`
+    /// for each player follows.
+    MediaSnapshot {
+        epoch: u64,
+        players: Vec<MediaPlayer>,
+        /// The player the computer would pick; the phone's own choice wins
+        /// while that player exists.
+        suggested: Option<u64>,
+    },
+    /// Receiver → phone: one player's state, sent on change.
+    MediaState {
+        epoch: u64,
+        state: MediaPlayerState,
+    },
+    /// Receiver → phone: part of an artwork thumbnail (a JPEG), in order
+    /// from offset 0, one chunk between other frames. `hash` is the SHA-256
+    /// of the whole thumbnail.
+    MediaArtwork {
+        hash: [u8; 32],
+        offset: u32,
+        total_bytes: u32,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+    },
+    /// Phone → receiver: send this thumbnail again (cache lost, reconnect).
+    MediaArtworkRequest {
+        hash: [u8; 32],
+    },
+    /// Phone → receiver: control a player.
+    MediaCommand {
+        request_id: u64,
+        player_id: u64,
+        command: MediaCommandKind,
+    },
+    /// Receiver → phone: how a `MediaCommand` went. `None` is success.
+    MediaCommandResult {
+        request_id: u64,
+        error: Option<MediaCommandError>,
+    },
+}
+
+/// How much media state a phone wants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaSubscription {
+    Off,
+    /// State changes only: for the lock screen while the app is closed.
+    Background,
+    /// The media page is visible: also correct position drift.
+    Foreground,
+}
+
+/// A player in a [`PhoneEvent::MediaSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaPlayer {
+    /// Scoped to the session; never reused within it.
+    pub player_id: u64,
+    /// The application's name, at most 64 bytes.
+    pub app_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaPlaybackStatus {
+    Playing,
+    Paused,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaLoop {
+    None,
+    Track,
+    Playlist,
+}
+
+/// What a player supports. The phone shows only these controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MediaCapabilities {
+    pub play: bool,
+    pub pause: bool,
+    pub next: bool,
+    pub previous: bool,
+    pub seek: bool,
+    pub shuffle: bool,
+    pub loop_mode: bool,
+    pub volume: bool,
+}
+
+/// One player's state. Text is UTF-8, cut at character boundaries: title and
+/// album to 256 bytes, all artists together to 256.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaPlayerState {
+    pub player_id: u64,
+    /// Changes with the track. A seek names the token it was aimed at.
+    pub track_token: u64,
+    pub status: MediaPlaybackStatus,
+    pub title: String,
+    pub artists: Vec<String>,
+    pub album: String,
+    pub length_us: Option<u64>,
+    /// Position when the frame was sent. The phone anchors it to its own
+    /// clock on receipt and advances it at `rate_permille` while playing.
+    pub position_us: u64,
+    /// Playback rate in thousandths; 1000 is normal speed.
+    pub rate_permille: u32,
+    /// SHA-256 of the artwork thumbnail, once there is one.
+    pub art_hash: Option<[u8; 32]>,
+    pub shuffle: Option<bool>,
+    pub loop_mode: Option<MediaLoop>,
+    /// 0–1000.
+    pub volume_permille: Option<u16>,
+    pub capabilities: MediaCapabilities,
+}
+
+/// Play and Pause are separate: a toggle could invert the state when a
+/// callback arrives late.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaCommandKind {
+    Play,
+    Pause,
+    Next,
+    Previous,
+    /// Absolute. `track_token` is the track's token when the scrub started.
+    SeekTo {
+        track_token: u64,
+        position_us: u64,
+    },
+    SetShuffle(bool),
+    SetLoop(MediaLoop),
+    /// 0–1000.
+    SetVolume(u16),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaCommandError {
+    UnknownPlayer,
+    NotSupported,
+    TrackChanged,
+    PermissionDenied,
+    RateLimited,
+    Failed(String),
 }
 
 /// One JPEG, small enough for a single encrypted message. No queued video backlog.

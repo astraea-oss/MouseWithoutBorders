@@ -1,7 +1,8 @@
 # Media remote: now playing across devices
 
-Status: outline, reviewed over five rounds (2026-11-27); ready for M0. Nothing below is
-implemented. Branch: `feature/media-remote-and-file-transfer`.
+Status: M1 (backend) implemented 2026-12-05 on this branch; see
+[Implementation notes](#implementation-notes). M0's Android half and M2–M4
+are not. Branch: `feature/media-remote-and-file-transfer`.
 Related: [live grants](live-grants.md) (prerequisite),
 [file transfer](file-transfer.md).
 
@@ -83,11 +84,15 @@ can implement the same `MediaSource` trait.
   others are held in reserve and take over if it closes.
 
   Each new player is read with `GetAll`. Its signals are already subscribed
-  (step 1). A signal **older** than the `GetAll` reply is dropped, because the
-  reply reflects it. That is decided by the sender's serial number, which a
-  player's connection increases with every message it sends. Newer signals
-  are applied. The same rule orders `Seeked` against `Position` reads. A
-  `PropertiesChanged` with `invalidated_properties` triggers a fresh `GetAll`.
+  (step 1). The reply is applied first, then **every** signal from that
+  player in arrival order, including signals older than the reply. (M1
+  changed this from dropping older signals by serial number: a player can
+  build its reply, send a change signal from another thread, then send the
+  reply, so the older serial carries the newer state. Every later change
+  produces a later signal, so re-applying an old one is harmless. A test
+  reproduces the race.) A `Seeked` older than the last `Position` read is
+  applied and followed by a fresh read. A `PropertiesChanged` with
+  `invalidated_properties` triggers a fresh `GetAll`.
 - **Position.** MPRIS does not signal ordinary playback progress. Read
   `Position` on every state change and on `Seeked`. While the phone reports the
   page visible (`Foreground`, below), re-read it every 2 s to correct drift.
@@ -305,11 +310,12 @@ HyprMobile milestones name the edge-kvm commit they require.
 
 **M1 — backend (edge-kvm).** Depends on [live grants](live-grants.md).
 
-- [ ] `edge-media` crate, the MPRIS source, local artwork and the
+- [x] `edge-media` crate, the MPRIS source, local artwork and the
   `media-remote-v1` messages.
-- [ ] Wiring into the phone session, with artwork interleaved one chunk at a
+- [x] Wiring into the phone session, with artwork interleaved one chunk at a
   time.
-- [ ] Tests:
+- [x] Tests (watcher tests run a private `dbus-daemon` with a scripted fake
+  player; they skip when `dbus-daemon` is missing):
   - maximum encoded sizes;
   - player churn and multiple instances;
   - an outdated `track_token`;
@@ -374,3 +380,42 @@ HyprMobile milestones name the edge-kvm commit they require.
 - [Android media controls](https://developer.android.com/media/implement/surfaces/mobile)
 - [`MediaSessionManager.getActiveSessions`](https://developer.android.com/reference/android/media/session/MediaSessionManager#getActiveSessions(android.content.ComponentName))
 - [Windows `GlobalSystemMediaTransportControlsSession`](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession) (for the future Windows source; it has no general session volume setter)
+
+## Implementation notes
+
+M1 as built (2026-12-05):
+
+- **Wire units are integers.** `PhoneEvent` derives `Eq`, so floats are out:
+  `rate_permille` (1000 = normal), `volume_permille` and `SetVolume(0–1000)`.
+  Positions and lengths are microseconds, as planned.
+- **Capabilities travel in `MediaState`,** not only the snapshot, because
+  they change with state (VLC drops `CanPlay` while playing).
+  `MediaSnapshot.players` carries the id and app name.
+- **Epochs.** A new epoch, unique for the receiver's run, starts with each
+  `MediaSubscribe`. A change in the player list or the suggestion re-sends
+  the snapshot under the same epoch, and the phone replaces its player list
+  on every snapshot.
+- **Manual choice lives on the phone.** The computer only sends
+  `suggested`, so the "manual choice wins" rule needs no state on the
+  computer.
+- **When state is sent.** A `MediaState` goes out when anything besides the
+  position changes. In `Foreground`, every fresh position reading is sent
+  too, which is the 2 s drift correction. In `Background`, a position is
+  sent only if it is more than 1 s from where the phone would have
+  extrapolated it (a seek).
+- **Shared versus per-session.** One watcher and one thumbnail cache per
+  receiver (`media_hub.rs`). The watcher runs in Foreground mode while any
+  session's page is visible. Player ids, delivered-art hashes, the rate
+  limit and in-flight commands are per session (`phone_media.rs`).
+- **Artwork key.** Thumbnails are cached per player, per track token and art
+  URL, so a player that reuses one file for every cover still sends each
+  track's image. Pending decodes for a player's older track are dropped when
+  a newer one is queued. Files are opened with `O_NOFOLLOW | O_NONBLOCK`
+  (a FIFO can't stall the decoder), and the format comes from the content.
+  WebP is decoded too.
+- **More than 8 players.** Playing players are preferred, then paused ones.
+- **Revocation.** The session stops media (aborting and awaiting in-flight
+  commands, dropping queued artwork) before it acknowledges. The phone hears
+  `GrantsChanged` only after that, so nothing media-related follows it. A
+  subscription made while not granted is remembered, and starts when the
+  grant arrives.

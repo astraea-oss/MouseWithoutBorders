@@ -28,11 +28,13 @@ use anyhow::{Context, Result};
 use edge_clipboard::ClipboardPeerFeatures;
 use edge_common::{AppConfig, Role};
 use edge_crypto::{
-    NoiseSession, PEER_GRANTS, PHONE_GRANTS, PhoneFeature, PinStatus, PinStore, PinnedPhone,
+    GRANT_MEDIA, NoiseSession, PEER_GRANTS, PHONE_GRANTS, PhoneFeature, PinStatus, PinStore,
+    PinnedPhone,
 };
 use edge_protocol::{
     AudioDirection, CLIPBOARD_IMAGE_EXTENSION, ClipboardCancelReason, ClipboardEvent, Frame,
-    HYPR_PHONE_EXTENSION, Heartbeat, Hello, NOTIFICATIONS_EXTENSION, PHONE_AUDIO_INVITE_EXTENSION,
+    HYPR_PHONE_EXTENSION, Heartbeat, Hello, MEDIA_REMOTE_EXTENSION, MediaCommandKind,
+    MediaSubscription, NOTIFICATIONS_EXTENSION, PHONE_AUDIO_INVITE_EXTENSION,
     PHONE_GRANTS_EXTENSION, PHONE_WINDOW_FOCUS_EXTENSION, PHONE_WINDOW_GESTURES_EXTENSION,
     PHONE_WINDOW_NAVIGATION_EXTENSION, PHONE_WINDOW_TYPING_EXTENSION, PHONE_WINDOW_VIDEO_EXTENSION,
     PHONE_WINDOW_VIDEO_MODES_EXTENSION, PHONE_WINDOW_VIEW_CHUNKS_EXTENSION,
@@ -51,8 +53,10 @@ use tokio::{
 use crate::{
     AbortOnDropTask, ClipboardWatchEvent, ReceiverClipboardState, append_portable_log,
     clipboard_hub::ClipboardChanges,
+    media_hub::MediaHub,
     notifications::{FreedesktopNotifications, NotificationMirror},
     phone_audio::{self, PhoneAudio},
+    phone_media::{self, PhoneMedia},
     phone_pairing::{PAIRING_WINDOW, PairingRefusal, PairingWindow, lan_addresses, pairing_uri},
     recv_clipboard_change, reject_pairing,
     tray::ReceiverTrayHandle,
@@ -149,6 +153,9 @@ enum PhoneFrame {
     RemoteMode(u64, bool),
     PairRequest(String),
     Unpair,
+    MediaSubscribe(MediaSubscription),
+    MediaArtworkRequest([u8; 32]),
+    MediaCommand(u64, u64, MediaCommandKind),
     NotAllowed(&'static str),
 }
 
@@ -198,6 +205,21 @@ fn classify_phone_frame(frame: &Frame) -> PhoneFrame {
             PhoneFrame::RemoteMode(*view_id, *media)
         }
         Frame::Phone(PhoneEvent::GrantsChanged { .. }) => PhoneFrame::NotAllowed("GrantsChanged"),
+        Frame::Phone(PhoneEvent::MediaSubscribe { mode }) => PhoneFrame::MediaSubscribe(*mode),
+        Frame::Phone(PhoneEvent::MediaArtworkRequest { hash }) => {
+            PhoneFrame::MediaArtworkRequest(*hash)
+        }
+        Frame::Phone(PhoneEvent::MediaCommand {
+            request_id,
+            player_id,
+            command,
+        }) => PhoneFrame::MediaCommand(*request_id, *player_id, *command),
+        Frame::Phone(
+            PhoneEvent::MediaSnapshot { .. }
+            | PhoneEvent::MediaState { .. }
+            | PhoneEvent::MediaArtwork { .. }
+            | PhoneEvent::MediaCommandResult { .. },
+        ) => PhoneFrame::NotAllowed("MediaOutput"),
         Frame::Phone(
             PhoneEvent::RemoteViewFrame(_)
             | PhoneEvent::RemoteViewFrameChunk { .. }
@@ -225,7 +247,7 @@ pub(crate) struct LocalHello {
 impl LocalHello {
     /// Advertises showing phone notifications and taking clipboard images
     /// when this receiver does.
-    fn frame(&self, notifications: bool, images: bool) -> Frame {
+    fn frame(&self, notifications: bool, images: bool, media: bool) -> Frame {
         let mut extensions = vec![
             HYPR_PHONE_EXTENSION.to_string(),
             PHONE_WINDOW_FOCUS_EXTENSION.to_string(),
@@ -245,6 +267,9 @@ impl LocalHello {
         }
         if images {
             extensions.push(CLIPBOARD_IMAGE_EXTENSION.to_string());
+        }
+        if media {
+            extensions.push(MEDIA_REMOTE_EXTENSION.to_string());
         }
         Frame::Hello(Hello {
             protocol_version: PROTOCOL_VERSION,
@@ -418,6 +443,8 @@ struct SessionContext {
     accepts_grants: bool,
     /// The receiver's grant generation when this session was admitted.
     grant_generation: u64,
+    /// Both sides do the media remote.
+    media: Option<MediaHub>,
     remote_owner: Arc<tokio::sync::Mutex<()>>,
     tray: Option<ReceiverTrayHandle>,
 }
@@ -500,6 +527,7 @@ pub(crate) struct PhoneSessions {
     tray: Option<ReceiverTrayHandle>,
     /// Bumped on every grant change; sessions report it to the phone.
     grant_generation: u64,
+    media_hub: Option<MediaHub>,
     /// Makes grant saves fail here, for tests.
     #[cfg(test)]
     save_fault: Option<edge_crypto::SaveFault>,
@@ -530,6 +558,7 @@ impl PhoneSessions {
             requests_rx,
             tray: None,
             grant_generation: 0,
+            media_hub: None,
             #[cfg(test)]
             save_fault: None,
         }
@@ -553,6 +582,11 @@ impl PhoneSessions {
     /// Enables showing phone notifications on the desktop.
     pub fn set_desktop_notifications(&mut self, desktop: FreedesktopNotifications) {
         self.desktop = Some(Arc::new(desktop));
+    }
+
+    /// Offers the media remote to phones.
+    pub fn set_media_hub(&mut self, hub: MediaHub) {
+        self.media_hub = Some(hub);
     }
 
     pub fn set_notification_hub(&mut self, hub: Option<crate::notification_hub::NotificationHub>) {
@@ -640,7 +674,9 @@ impl PhoneSessions {
             .clipboard
             .as_ref()
             .is_some_and(|source| source.config.clipboard.images_enabled);
-        let hello = self.local.frame(self.desktop.is_some(), images);
+        let hello = self
+            .local
+            .frame(self.desktop.is_some(), images, self.media_hub.is_some());
         let notifications = self.desktop.clone().map(|desktop| SessionNotifications {
             desktop,
             mirror: Arc::clone(self.mirrors.entry(fingerprint.clone()).or_default()),
@@ -670,6 +706,10 @@ impl PhoneSessions {
                 && crate::phone_remote_video::available(),
             accepts_grants: advertises(PHONE_GRANTS_EXTENSION),
             grant_generation: self.grant_generation,
+            media: self
+                .media_hub
+                .clone()
+                .filter(|_| advertises(MEDIA_REMOTE_EXTENSION)),
             remote_owner: self.remote_owner.clone(),
             tray: self.tray.clone(),
         };
@@ -1397,6 +1437,12 @@ async fn run_phone_session(
     let mut ping_sequence = 0_u64;
     let mut ping_sent: Option<(u64, Instant)> = None;
     let mut reported_audio: Option<AudioDirection> = None;
+    // What the phone asked for, kept while media isn't granted so a grant
+    // can start it.
+    let mut media_wanted = MediaSubscription::Off;
+    let mut media: Option<PhoneMedia> = None;
+    let mut media_pace = time::interval(Duration::from_millis(2));
+    media_pace.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let dead = time::sleep(timings.dead_after);
     tokio::pin!(dead);
 
@@ -1436,7 +1482,13 @@ async fn run_phone_session(
                     // session; a change to those needs a fresh one.
                     let reconnect = updated.allowed_features != phone.allowed_features
                         || !context.accepts_grants;
+                    let media_revoked = phone.allows(GRANT_MEDIA) && !updated.allows(GRANT_MEDIA);
+                    let media_granted = !phone.allows(GRANT_MEDIA) && updated.allows(GRANT_MEDIA);
                     phone = updated;
+                    // Stop before acknowledging: nothing for it is sent after.
+                    if media_revoked && let Some(running) = media.take() {
+                        running.stop().await;
+                    }
                     if let Some(tray) = &context.tray {
                         tray.phone_grants(context.fingerprint.clone(), phone.grant_names()).await;
                     }
@@ -1449,6 +1501,17 @@ async fn run_phone_session(
                     }
                     if let Some(done) = done {
                         done.send(()).ok();
+                    }
+                    if media_granted
+                        && !reconnect
+                        && media_wanted != MediaSubscription::Off
+                        && let Some(hub) = &context.media
+                    {
+                        let (started, frames) = PhoneMedia::start(hub.clone(), media_wanted).await;
+                        media = Some(started);
+                        for frame in frames {
+                            send(&mut writer, &frame).await?;
+                        }
                     }
                     if reconnect {
                         tracing::info!(phone = %context.name, "grants changed; closing so the phone reconnects");
@@ -1478,6 +1541,17 @@ async fn run_phone_session(
             }
             () = &mut dead => {
                 anyhow::bail!("phone silent for {:?}", timings.dead_after);
+            }
+            frames = media_next(&mut media) => {
+                for frame in frames {
+                    send(&mut writer, &frame).await?;
+                }
+            }
+            // Artwork chunks go out one at a time between other frames.
+            _ = media_pace.tick(), if media.as_ref().is_some_and(PhoneMedia::has_art_to_send) => {
+                if let Some(frame) = media.as_mut().and_then(PhoneMedia::next_art_chunk) {
+                    send(&mut writer, &frame).await?;
+                }
             }
             // Image chunks go out between other frames.
             _ = image_pace.tick(), if clipboard.as_ref().is_some_and(|sync| sync.state.outgoing.is_some()) => {
@@ -1677,6 +1751,54 @@ async fn run_phone_session(
                         }
                     }
                     PhoneFrame::AudioStopped => audio = None,
+                    PhoneFrame::MediaSubscribe(mode) => {
+                        let Some(hub) = &context.media else {
+                            anyhow::bail!("media remote was not negotiated");
+                        };
+                        media_wanted = mode;
+                        if mode == MediaSubscription::Off || !phone.allows(GRANT_MEDIA) {
+                            if let Some(running) = media.take() {
+                                running.stop().await;
+                            }
+                            continue;
+                        }
+                        let frames = match &mut media {
+                            Some(running) => running.subscribe(mode),
+                            None => {
+                                let (started, frames) = PhoneMedia::start(hub.clone(), mode).await;
+                                media = Some(started);
+                                frames
+                            }
+                        };
+                        for frame in frames {
+                            send(&mut writer, &frame).await?;
+                        }
+                    }
+                    PhoneFrame::MediaArtworkRequest(hash) => {
+                        anyhow::ensure!(context.media.is_some(), "media remote was not negotiated");
+                        if let Some(running) = &mut media {
+                            running.resend_art(&hash);
+                        }
+                    }
+                    PhoneFrame::MediaCommand(request_id, player_id, command) => {
+                        anyhow::ensure!(context.media.is_some(), "media remote was not negotiated");
+                        let refused = if !phone.allows(GRANT_MEDIA) {
+                            Some(phone_media::result_frame(
+                                request_id,
+                                Err(edge_media::CommandError::PermissionDenied),
+                            ))
+                        } else if let Some(running) = &mut media {
+                            running.command(request_id, player_id, command, std::time::Instant::now())
+                        } else {
+                            Some(phone_media::result_frame(
+                                request_id,
+                                Err(edge_media::CommandError::UnknownPlayer),
+                            ))
+                        };
+                        if let Some(frame) = refused {
+                            send(&mut writer, &frame).await?;
+                        }
+                    }
                     PhoneFrame::Unpair => {
                         context
                             .requests
@@ -1693,6 +1815,13 @@ async fn run_phone_session(
                 }
             }
         }
+    }
+}
+
+async fn media_next(media: &mut Option<PhoneMedia>) -> Vec<Frame> {
+    match media {
+        Some(media) => media.next().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1754,7 +1883,7 @@ pub(crate) async fn assert_history_failure_keeps_phone_connected(
             role: Role::Receiver,
             fingerprint: identity.fingerprint(),
         }
-        .frame(false, true);
+        .frame(false, true, false);
         let context = SessionContext {
             name: "Overflow phone".into(),
             fingerprint: fingerprint.clone(),
@@ -1776,6 +1905,7 @@ pub(crate) async fn assert_history_failure_keeps_phone_connected(
             accepts_video_modes: false,
             accepts_grants: false,
             grant_generation: 0,
+            media: None,
             remote_owner: Arc::default(),
             tray: None,
         };
@@ -2007,7 +2137,7 @@ mod tests {
                 role: Role::Receiver,
                 fingerprint: receiver_identity.fingerprint(),
             }
-            .frame(false, false);
+            .frame(false, false, false);
             let context = SessionContext {
                 name: "Pixel".to_string(),
                 fingerprint: "phone".to_string(),
@@ -2025,6 +2155,7 @@ mod tests {
                 accepts_video_modes: false,
                 accepts_grants: false,
                 grant_generation: 0,
+                media: None,
                 remote_owner: Arc::default(),
                 tray: None,
             };
@@ -2673,6 +2804,14 @@ mod tests {
     }
 
     async fn start_grant_session(extra: &[&str], accepts_grants: bool) -> GrantHarness {
+        start_media_session(extra, accepts_grants, None).await
+    }
+
+    async fn start_media_session(
+        extra: &[&str],
+        accepts_grants: bool,
+        media: Option<MediaHub>,
+    ) -> GrantHarness {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pins.toml");
         let phone_identity = IdentityKey::generate().unwrap();
@@ -2688,6 +2827,10 @@ mod tests {
         );
         pins.save(&path).await.unwrap();
         let mut phones = sessions();
+        let media_negotiated = media.is_some();
+        if let Some(hub) = media {
+            phones.set_media_hub(hub);
+        }
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2707,6 +2850,9 @@ mod tests {
         let mut extensions = vec![HYPR_PHONE_EXTENSION.to_string()];
         if accepts_grants {
             extensions.push(PHONE_GRANTS_EXTENSION.to_string());
+        }
+        if media_negotiated {
+            extensions.push(MEDIA_REMOTE_EXTENSION.to_string());
         }
         phones.start(
             session,
@@ -2973,5 +3119,301 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    // ---- Media remote ----
+
+    use crate::media_test_support::{FakePlayer, FakeState, PrivateBus};
+
+    async fn media_hub(bus: &PrivateBus) -> MediaHub {
+        let watcher =
+            crate::media_mpris::spawn_on(bus.connect().await, crate::media_mpris::Mode::Background)
+                .await
+                .unwrap();
+        MediaHub::with_watcher(Some(watcher))
+    }
+
+    async fn send_event(phone: &mut NoiseSession<TcpStream>, event: PhoneEvent) {
+        write_secure_frame(phone, &Frame::Phone(event))
+            .await
+            .unwrap();
+    }
+
+    /// The next frame matching `wanted`, skipping pings and other frames.
+    async fn wait_event(
+        phone: &mut NoiseSession<TcpStream>,
+        what: &str,
+        wanted: impl Fn(&PhoneEvent) -> bool,
+    ) -> PhoneEvent {
+        let found = time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Frame::Phone(event) = next_event(phone).await
+                    && wanted(&event)
+                {
+                    return event;
+                }
+            }
+        })
+        .await;
+        found.unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+    }
+
+    fn is_media(event: &PhoneEvent) -> bool {
+        matches!(
+            event,
+            PhoneEvent::MediaSnapshot { .. }
+                | PhoneEvent::MediaState { .. }
+                | PhoneEvent::MediaArtwork { .. }
+                | PhoneEvent::MediaCommandResult { .. }
+        )
+    }
+
+    macro_rules! private_bus {
+        () => {
+            match PrivateBus::start() {
+                Some(bus) => bus,
+                None => {
+                    eprintln!("skipped: dbus-daemon isn't available");
+                    return;
+                }
+            }
+        };
+    }
+
+    #[tokio::test]
+    async fn a_media_subscription_shows_players_and_commands_control_them() {
+        let bus = private_bus!();
+        let player = FakePlayer::start(&bus, "fake", FakeState::default()).await;
+        let hub = media_hub(&bus).await;
+        let mut harness = start_media_session(&["media"], true, Some(hub)).await;
+        let phone = &mut harness.phone;
+        send_event(
+            phone,
+            PhoneEvent::MediaSubscribe {
+                mode: MediaSubscription::Background,
+            },
+        )
+        .await;
+        let PhoneEvent::MediaSnapshot {
+            players, suggested, ..
+        } = wait_event(
+            phone,
+            "a snapshot",
+            |e| matches!(e, PhoneEvent::MediaSnapshot { players, .. } if !players.is_empty()),
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(players.len(), 1);
+        assert_eq!(players[0].app_name, "Fake");
+        let id = players[0].player_id;
+        assert_eq!(suggested, Some(id));
+        let PhoneEvent::MediaState { state, .. } = wait_event(phone, "its state", |e| {
+            matches!(e, PhoneEvent::MediaState { .. })
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(state.title, "Track 1");
+        assert_eq!(state.status, edge_protocol::MediaPlaybackStatus::Playing);
+        let token = state.track_token;
+
+        send_event(
+            phone,
+            PhoneEvent::MediaCommand {
+                request_id: 1,
+                player_id: id,
+                command: MediaCommandKind::Pause,
+            },
+        )
+        .await;
+        wait_event(phone, "the pause result", |e| {
+            matches!(
+                e,
+                PhoneEvent::MediaCommandResult {
+                    request_id: 1,
+                    error: None
+                }
+            )
+        })
+        .await;
+        wait_event(phone, "the paused state", |e| {
+            matches!(e, PhoneEvent::MediaState { state, .. }
+                if state.status == edge_protocol::MediaPlaybackStatus::Paused)
+        })
+        .await;
+        assert!(player.calls().contains(&"Pause".to_string()));
+
+        player
+            .set(|state| {
+                state.track = 2;
+                state.title = "Track 2".into();
+            })
+            .await;
+        wait_event(
+            phone,
+            "the new track",
+            |e| matches!(e, PhoneEvent::MediaState { state, .. } if state.title == "Track 2"),
+        )
+        .await;
+        send_event(
+            phone,
+            PhoneEvent::MediaCommand {
+                request_id: 2,
+                player_id: id,
+                command: MediaCommandKind::SeekTo {
+                    track_token: token,
+                    position_us: 5_000_000,
+                },
+            },
+        )
+        .await;
+        wait_event(phone, "TrackChanged", |e| {
+            matches!(
+                e,
+                PhoneEvent::MediaCommandResult {
+                    request_id: 2,
+                    error: Some(edge_protocol::MediaCommandError::TrackChanged),
+                }
+            )
+        })
+        .await;
+        send_event(
+            phone,
+            PhoneEvent::MediaCommand {
+                request_id: 3,
+                player_id: id + 50,
+                command: MediaCommandKind::Play,
+            },
+        )
+        .await;
+        wait_event(phone, "UnknownPlayer", |e| {
+            matches!(
+                e,
+                PhoneEvent::MediaCommandResult {
+                    request_id: 3,
+                    error: Some(edge_protocol::MediaCommandError::UnknownPlayer),
+                }
+            )
+        })
+        .await;
+    }
+
+    fn noisy_png(path: &Path) {
+        let mut seed = 12345_u32;
+        let image = image::RgbImage::from_fn(700, 700, |_, _| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let [a, b, c, _] = seed.to_le_bytes();
+            image::Rgb([a, b, c])
+        });
+        image
+            .save_with_format(path, image::ImageFormat::Png)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn media_follows_the_grant_and_stops_completely_on_revocation() {
+        let bus = private_bus!();
+        let dir = tempfile::tempdir().unwrap();
+        let art = dir.path().join("cover");
+        noisy_png(&art);
+        let _player = FakePlayer::start(
+            &bus,
+            "fake",
+            FakeState {
+                art_url: Some(format!("file://{}", art.display())),
+                ..FakeState::default()
+            },
+        )
+        .await;
+        let hub = media_hub(&bus).await;
+        let mut harness = start_media_session(&[], true, Some(hub)).await;
+        granted(next_event(&mut harness.phone).await);
+
+        // Not granted: the subscription waits, and commands are refused.
+        send_event(
+            &mut harness.phone,
+            PhoneEvent::MediaSubscribe {
+                mode: MediaSubscription::Background,
+            },
+        )
+        .await;
+        send_event(
+            &mut harness.phone,
+            PhoneEvent::MediaCommand {
+                request_id: 9,
+                player_id: 1,
+                command: MediaCommandKind::Play,
+            },
+        )
+        .await;
+        let refused = wait_event(&mut harness.phone, "a result", is_media).await;
+        assert_eq!(
+            refused,
+            PhoneEvent::MediaCommandResult {
+                request_id: 9,
+                error: Some(edge_protocol::MediaCommandError::PermissionDenied),
+            }
+        );
+
+        // Granting starts the waiting subscription, artwork included.
+        assert_eq!(
+            harness.set("media", true, None).await,
+            GrantOutcome::Ok { warning: None }
+        );
+        let (features, _) = granted(next_event(&mut harness.phone).await);
+        assert!(features.contains(&"media".to_string()));
+        wait_event(&mut harness.phone, "a snapshot", |e| {
+            matches!(e, PhoneEvent::MediaSnapshot { .. })
+        })
+        .await;
+        let PhoneEvent::MediaState { state, .. } = wait_event(
+            &mut harness.phone,
+            "a state with artwork",
+            |e| matches!(e, PhoneEvent::MediaState { state, .. } if state.art_hash.is_some()),
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        let hash = state.art_hash.unwrap();
+        let PhoneEvent::MediaArtwork { total_bytes, .. } = wait_event(
+            &mut harness.phone,
+            "the first chunk",
+            |e| matches!(e, PhoneEvent::MediaArtwork { hash: h, offset: 0, .. } if *h == hash),
+        )
+        .await
+        else {
+            unreachable!()
+        };
+        assert!(total_bytes as usize <= edge_protocol::MEDIA_ARTWORK_MAX_BYTES);
+
+        // Revoke, possibly mid-artwork. Everything after the phone hears of
+        // the revocation was sent after cleanup: none of it may be media.
+        assert_eq!(
+            harness.set("media", false, None).await,
+            GrantOutcome::Ok { warning: None }
+        );
+        loop {
+            match next_event(&mut harness.phone).await {
+                Frame::Phone(PhoneEvent::GrantsChanged { features, .. }) => {
+                    assert!(!features.contains(&"media".to_string()));
+                    break;
+                }
+                Frame::Phone(event) if is_media(&event) => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let quiet = time::timeout(Duration::from_millis(500), async {
+            loop {
+                if let Frame::Phone(event) = next_event(&mut harness.phone).await {
+                    return event;
+                }
+            }
+        })
+        .await;
+        assert!(quiet.is_err(), "sent after revocation: {quiet:?}");
     }
 }
