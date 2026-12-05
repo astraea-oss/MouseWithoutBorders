@@ -1,8 +1,9 @@
 # Media remote: now playing across devices
 
-Status: M1 (backend) and M3 (network artwork) implemented 2026-12-05 on this
-branch; see [Implementation notes](#implementation-notes). M0's Android
-half, M2 and M4 are not. Branch: `feature/media-remote-and-file-transfer`.
+Status: M1 (backend), M2 (HyprMobile, pending the rev bump) and M3 (network
+artwork) implemented 2026-12-05; see
+[Implementation notes](#implementation-notes). M0 still needs the real phone
+and an API 29–32 emulator; M4 is not started. Branch: `feature/media-remote-and-file-transfer`.
 Related: [live grants](live-grants.md) (prerequisite),
 [file transfer](file-transfer.md).
 
@@ -299,7 +300,10 @@ HyprMobile milestones name the edge-kvm commit they require.
   `edge-receiver-linux --test-media`
   ([record](../testing/media-mpris-spike.md)); Spotify, Firefox and mpv
   pending.
-- [ ] Android, on the CMF Phone 2 Pro (Android 16) and an API 29–32 emulator:
+- [ ] Android, on the CMF Phone 2 Pro (Android 16) and an API 29–32 emulator.
+  **API 36 emulator done** with the M2 build
+  ([record](../testing/media-android-emulator.md)); the phone and API 29–32
+  are pending:
   a remote-only framework `MediaSession` card under the current
   `connectedDevice` service, with no `mediaPlayback` type. Confirm which
   controls each surface shows.
@@ -331,9 +335,14 @@ HyprMobile milestones name the edge-kvm commit they require.
 
 **M2 — HyprMobile.** Requires the M1 commit and the coordinated `rev` bump.
 
-- [ ] hypr-core handling, the service-owned subscription,
-  `RemoteMediaSession.kt`, the tile and page, and the shared session with
-  `PhonePlayer`.
+- [x] hypr-core handling, the service-owned subscription,
+  `RemoteMediaSession.kt`, the tile and page. Built on HyprMobile
+  `feature/media-remote` and run on an emulator
+  ([record](../testing/media-android-emulator.md)). `PhonePlayer` has no
+  `MediaSession` of its own, so there is only ever one card. **Pending:** the
+  coordinated `rev` bump once this branch is on edge-kvm `main`. The page
+  polls `media_status` every 500 ms, like the rest of the app, rather than
+  using Tauri events.
 
 **M3 — network artwork (opt-in).**
 
