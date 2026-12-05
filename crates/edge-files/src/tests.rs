@@ -612,7 +612,7 @@ fn a_crash_while_creating_the_download_directory_is_recovered() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod real {
     use super::*;
     use crate::storage::RealStorage;

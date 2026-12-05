@@ -61,6 +61,8 @@ pub enum Update {
         transfer_id: [u8; 16],
         index: u32,
         name: String,
+        /// As the sender described it.
+        mime: String,
     },
     Finished {
         transfer_id: [u8; 16],
@@ -855,6 +857,7 @@ impl<S: Storage> Receiver<S> {
             transfer_id: id,
             index,
             name: display_name,
+            mime: entry.mime.clone(),
         }));
         let record = self.receipts.get(&self.peer, id);
         let all_committed = record.is_some_and(|record| {

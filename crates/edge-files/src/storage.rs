@@ -47,7 +47,7 @@ pub trait Storage: Send {
 }
 
 pub use mem::MemStorage;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use real::RealStorage;
 
 mod mem {
@@ -334,7 +334,7 @@ mod mem {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod real {
     use std::{
         os::fd::OwnedFd,
