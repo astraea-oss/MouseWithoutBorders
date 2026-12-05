@@ -163,7 +163,34 @@ cannot receive chunked text. Oversized text is then skipped with a warning
 instead of dropping the connection.
 
 Multiple copied files, arbitrary files, and file paths themselves are
-intentionally not transferred.
+intentionally not transferred **through the clipboard**. Sending files to a
+phone is a separate, explicit feature (below); it never sends paths either.
+
+### Files and media with a phone
+
+A paired phone with the `files` grant can send photos and files to this
+computer, and receive them:
+
+```bash
+edge-receiver-linux send-files "CMF Phone 2 Pro" ~/Pictures/holiday.jpg
+edge-receiver-linux transfers
+edge-receiver-linux transfer-cancel <id>
+```
+
+The tray's phone menu has **Send files to …** (the desktop's file chooser)
+and **Open received files**. Received files go to `[files] download_dir`
+(default: your Downloads folder's `hyprKvm`), never overwriting anything; set
+`auto_accept_phones = false` to approve each offer with `transfer-accept`.
+Interrupted transfers resume without duplicating files.
+
+With the `media` grant, the phone shows and controls what's playing here
+(MPRIS), including on its lock screen. `[media] fetch_remote_artwork = true`
+also fetches `https` album art (public addresses only).
+
+Grants are per phone and can change while it's connected:
+`edge-receiver-linux phone-grants <phone>` and
+`edge-receiver-linux phone-grant <phone> media|files on|off`, or the
+checkboxes in the tray's phone menu.
 
 With `input.inject.backend = "auto"`, `--test-input` uses `uinput` in a Niri session so
 synthetic keys pass through Niri's normal compositor-shortcut path. On Hyprland

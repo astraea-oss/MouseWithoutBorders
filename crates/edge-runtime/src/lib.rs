@@ -122,6 +122,15 @@ where
     }
 }
 
+impl<W> edge_protocol::outbox::FrameWrite for SecureFrameWriter<W>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    async fn write_frame(&mut self, frame: &Frame) -> std::result::Result<(), String> {
+        self.write(frame).await.map_err(|error| error.to_string())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LivenessConfig {
     pub active_heartbeat_interval: Duration,

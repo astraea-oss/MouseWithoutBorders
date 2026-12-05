@@ -19,6 +19,7 @@ edge-crypto = { path = "../../crates/edge-crypto" }
 edge-geometry = { path = "../../crates/edge-geometry" }
 edge-linux-input = { path = "../../crates/edge-linux-input" }
 edge-linux-audio = { path = "../../crates/edge-linux-audio" }
+edge-files = { path = "../../crates/edge-files" }
 edge-media = { path = "../../crates/edge-media" }
 edge-protocol = { path = "../../crates/edge-protocol" }
 edge-runtime = { path = "../../crates/edge-runtime" }

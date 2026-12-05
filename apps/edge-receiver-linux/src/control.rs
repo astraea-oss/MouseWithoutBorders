@@ -24,6 +24,11 @@
 //! peer-grant <grant> on|off <expected fp|-> <name|fingerprint>
 //!                     → [warning <text>], then ok | revoked-not-saved <message>
 //!                       | not-found | pin-changed | error <message>
+//! send-files {"device": …, "paths": […]}
+//!                     → queued <id> | error <message>
+//! transfers           → transfer <json> …, then end
+//! transfer-accept|transfer-decline|transfer-cancel <id prefix>
+//!                     → ok | error <message>
 //! ```
 //!
 //! Device names may contain spaces, so they come last.
@@ -47,7 +52,9 @@ use tokio::{
 
 use crate::{
     AbortOnDropTask, append_portable_log,
+    files_hub::TransferView,
     phone::{GrantOutcome, PairingOffer, PhoneGrants, PhoneRequest},
+    phone_files::FilesAction,
     tray::{ReceiverTrayHandle, TrayCommand, TrayStatus},
 };
 
@@ -73,6 +80,25 @@ pub(crate) enum ControlCommand {
         grant: String,
         state: GrantState,
     },
+    /// Send files to a phone. It saves photos and videos to its gallery and
+    /// anything else to Download/HyprMobile.
+    SendFiles {
+        /// The phone's name or key fingerprint.
+        device: String,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// List recent file transfers.
+    Transfers,
+    /// Accept files a phone offered (when set to ask first).
+    TransferAccept {
+        /// The transfer id shown by `transfers` (a prefix is enough).
+        id: String,
+    },
+    /// Decline files a phone offered.
+    TransferDecline { id: String },
+    /// Cancel a transfer in either direction.
+    TransferCancel { id: String },
     /// Turn a paired computer's files grant on or off. A computer pair
     /// needs it on both computers.
     PeerGrant {
@@ -282,6 +308,52 @@ async fn handle_client(
             })?;
             outcome_reply(&outcome.await?)
         }
+        (Some("send-files"), json) => {
+            #[derive(serde::Deserialize)]
+            struct Send {
+                device: String,
+                paths: Vec<PathBuf>,
+            }
+            match serde_json::from_str::<Send>(&json) {
+                Ok(send) => {
+                    let (reply, result) = oneshot::channel();
+                    requests.send(PhoneRequest::SendFiles {
+                        device: send.device,
+                        paths: send.paths,
+                        reply,
+                    })?;
+                    match result.await? {
+                        Ok(id) => format!("queued {id}\n"),
+                        Err(error) => format!("error {}\n", error.replace('\n', " ")),
+                    }
+                }
+                Err(error) => format!("error bad request: {error}\n"),
+            }
+        }
+        (Some("transfers"), _) => {
+            let (reply, list) = oneshot::channel();
+            requests.send(PhoneRequest::Transfers { reply })?;
+            let mut response = String::new();
+            for view in list.await? {
+                response.push_str(&format!("transfer {}\n", transfer_json(&view)));
+            }
+            response + "end\n"
+        }
+        (Some(kind @ ("transfer-accept" | "transfer-decline" | "transfer-cancel")), id)
+            if !id.is_empty() =>
+        {
+            let action = match kind {
+                "transfer-accept" => FilesAction::Accept,
+                "transfer-decline" => FilesAction::Decline,
+                _ => FilesAction::Cancel,
+            };
+            let (reply, result) = oneshot::channel();
+            requests.send(PhoneRequest::TransferAction { id, action, reply })?;
+            match result.await? {
+                Ok(()) => "ok\n".to_string(),
+                Err(error) => format!("error {error}\n"),
+            }
+        }
         (Some("notification-setup"), _) => match &notifications {
             Some(notifications) => match notifications.setup().await {
                 Ok(setup) => format!("notifications {}\n", serde_json::to_string(&setup)?),
@@ -304,6 +376,19 @@ async fn handle_client(
     };
     writer.write_all(response.as_bytes()).await?;
     Ok(())
+}
+
+fn transfer_json(view: &TransferView) -> String {
+    serde_json::json!({
+        "id": view.short_id(),
+        "phone": view.phone_name,
+        "direction": if view.incoming { "in" } else { "out" },
+        "state": view.state,
+        "files": view.files,
+        "done": view.done_bytes,
+        "total": view.total_bytes,
+    })
+    .to_string()
 }
 
 fn grants_reply(grants: &PhoneGrants) -> String {
@@ -421,9 +506,95 @@ async fn change_grant(kind: &str, device: &str, grant: &str, state: GrantState) 
     Ok(())
 }
 
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Prints the transfers the receiver lists.
+async fn show_transfers() -> Result<()> {
+    let mut any = false;
+    for line in request_lines("transfers").await? {
+        let Some(json) = line.strip_prefix("transfer ") else {
+            continue;
+        };
+        let view: serde_json::Value = serde_json::from_str(json)?;
+        any = true;
+        let files = view["files"].as_array().map(Vec::len).unwrap_or(0);
+        let arrow = if view["direction"] == "in" {
+            "←"
+        } else {
+            "→"
+        };
+        println!(
+            "{}  {arrow} {}  {}/{}  {} file(s)  {}",
+            view["id"].as_str().unwrap_or("?"),
+            view["phone"].as_str().unwrap_or("?"),
+            human_bytes(view["done"].as_u64().unwrap_or(0)),
+            human_bytes(view["total"].as_u64().unwrap_or(0)),
+            files,
+            view["state"].as_str().unwrap_or(""),
+        );
+    }
+    if !any {
+        println!("No recent transfers.");
+    }
+    Ok(())
+}
+
 /// Runs a control command against the running receiver and prints the result.
 pub(crate) async fn run_client(command: ControlCommand) -> Result<()> {
     match &command {
+        ControlCommand::SendFiles { device, paths } => {
+            let paths: Vec<PathBuf> = paths
+                .iter()
+                .map(|path| {
+                    std::fs::canonicalize(path)
+                        .with_context(|| format!("can't find {}", path.display()))
+                })
+                .collect::<Result<_>>()?;
+            let request = serde_json::json!({ "device": device, "paths": paths });
+            for line in request_lines(&format!("send-files {request}")).await? {
+                let (keyword, value) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+                match keyword {
+                    "queued" => println!(
+                        "Queued as {value}; it starts when {device} is connected. See `edge-receiver-linux transfers`."
+                    ),
+                    "error" => anyhow::bail!("{value}"),
+                    other => anyhow::bail!("unexpected reply from the receiver: {other}"),
+                }
+            }
+            return Ok(());
+        }
+        ControlCommand::Transfers => return show_transfers().await,
+        ControlCommand::TransferAccept { id }
+        | ControlCommand::TransferDecline { id }
+        | ControlCommand::TransferCancel { id } => {
+            let kind = match &command {
+                ControlCommand::TransferAccept { .. } => "transfer-accept",
+                ControlCommand::TransferDecline { .. } => "transfer-decline",
+                _ => "transfer-cancel",
+            };
+            for line in request_lines(&format!("{kind} {id}")).await? {
+                let (keyword, value) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+                match keyword {
+                    "ok" => println!("Done."),
+                    "error" => anyhow::bail!("{value}"),
+                    other => anyhow::bail!("unexpected reply from the receiver: {other}"),
+                }
+            }
+            return Ok(());
+        }
         ControlCommand::PhoneGrants { device } => {
             return show_grants("phone-grants", device).await.map(drop);
         }
@@ -454,7 +625,12 @@ pub(crate) async fn run_client(command: ControlCommand) -> Result<()> {
         ControlCommand::ListPhones => "list-phones".to_string(),
         ControlCommand::PhoneGrants { .. }
         | ControlCommand::PhoneGrant { .. }
-        | ControlCommand::PeerGrant { .. } => unreachable!("handled above"),
+        | ControlCommand::PeerGrant { .. }
+        | ControlCommand::SendFiles { .. }
+        | ControlCommand::Transfers
+        | ControlCommand::TransferAccept { .. }
+        | ControlCommand::TransferDecline { .. }
+        | ControlCommand::TransferCancel { .. } => unreachable!("handled above"),
     };
     writer.write_all(format!("{request}\n").as_bytes()).await?;
 

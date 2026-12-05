@@ -28,22 +28,24 @@ use anyhow::{Context, Result};
 use edge_clipboard::ClipboardPeerFeatures;
 use edge_common::{AppConfig, Role};
 use edge_crypto::{
-    GRANT_MEDIA, NoiseSession, PEER_GRANTS, PHONE_GRANTS, PhoneFeature, PinStatus, PinStore,
-    PinnedPhone,
+    GRANT_FILES, GRANT_MEDIA, NoiseSession, PEER_GRANTS, PHONE_GRANTS, PhoneFeature, PinStatus,
+    PinStore, PinnedPhone,
 };
 use edge_protocol::{
-    AudioDirection, CLIPBOARD_IMAGE_EXTENSION, ClipboardCancelReason, ClipboardEvent, Frame,
-    HYPR_PHONE_EXTENSION, Heartbeat, Hello, MEDIA_REMOTE_EXTENSION, MediaCommandKind,
-    MediaSubscription, NOTIFICATIONS_EXTENSION, PHONE_AUDIO_INVITE_EXTENSION,
-    PHONE_GRANTS_EXTENSION, PHONE_WINDOW_FOCUS_EXTENSION, PHONE_WINDOW_GESTURES_EXTENSION,
+    AudioDirection, CLIPBOARD_IMAGE_EXTENSION, ClipboardCancelReason, ClipboardEvent,
+    FILE_TRANSFER_EXTENSION, FileDecisionOutcome, FileRejection, Frame, HYPR_PHONE_EXTENSION,
+    Heartbeat, Hello, MEDIA_REMOTE_EXTENSION, MediaCommandKind, MediaSubscription,
+    NOTIFICATIONS_EXTENSION, PHONE_AUDIO_INVITE_EXTENSION, PHONE_GRANTS_EXTENSION,
+    PHONE_WINDOW_FOCUS_EXTENSION, PHONE_WINDOW_GESTURES_EXTENSION,
     PHONE_WINDOW_NAVIGATION_EXTENSION, PHONE_WINDOW_TYPING_EXTENSION, PHONE_WINDOW_VIDEO_EXTENSION,
     PHONE_WINDOW_VIDEO_MODES_EXTENSION, PHONE_WINDOW_VIEW_CHUNKS_EXTENSION,
     PHONE_WINDOW_VIEW_EXTENSION, PROTOCOL_VERSION, PhoneEvent, RemoteAction, RemoteError,
     WindowFocusState,
 };
-use edge_runtime::{SecureFrameReader, SecureFrameSession, SecureFrameWriter};
+use edge_protocol::{outbox::Outbox, scheduler::BulkClass};
+use edge_runtime::{SecureFrameReader, SecureFrameSession};
 use tokio::{
-    io::{ReadHalf, WriteHalf},
+    io::ReadHalf,
     net::TcpStream,
     sync::{mpsc, oneshot, watch},
     task::AbortHandle,
@@ -53,9 +55,11 @@ use tokio::{
 use crate::{
     AbortOnDropTask, ClipboardWatchEvent, ReceiverClipboardState, append_portable_log,
     clipboard_hub::ClipboardChanges,
+    files_hub::{FilesHub, TransferView},
     media_hub::MediaHub,
     notifications::{FreedesktopNotifications, NotificationMirror},
     phone_audio::{self, PhoneAudio},
+    phone_files::{FilesAction, PhoneFiles},
     phone_media::{self, PhoneMedia},
     phone_pairing::{PAIRING_WINDOW, PairingRefusal, PairingWindow, lan_addresses, pairing_uri},
     recv_clipboard_change, reject_pairing,
@@ -156,6 +160,8 @@ enum PhoneFrame {
     MediaSubscribe(MediaSubscription),
     MediaArtworkRequest([u8; 32]),
     MediaCommand(u64, u64, MediaCommandKind),
+    /// File transfer, either direction.
+    File(Box<PhoneEvent>),
     NotAllowed(&'static str),
 }
 
@@ -229,7 +235,10 @@ fn classify_phone_frame(frame: &Frame) -> PhoneFrame {
             | PhoneEvent::FileCancel { .. }
             | PhoneEvent::FileProbe { .. }
             | PhoneEvent::FileProbeAck { .. },
-        ) => PhoneFrame::NotAllowed("File"),
+        ) => PhoneFrame::File(Box::new(match frame {
+            Frame::Phone(event) => event.clone(),
+            _ => unreachable!("matched a phone frame"),
+        })),
         Frame::Phone(
             PhoneEvent::MediaSnapshot { .. }
             | PhoneEvent::MediaState { .. }
@@ -263,7 +272,12 @@ pub(crate) struct LocalHello {
 impl LocalHello {
     /// Advertises showing phone notifications and taking clipboard images
     /// when this receiver does.
+    #[cfg(test)]
     fn frame(&self, notifications: bool, images: bool, media: bool) -> Frame {
+        self.frame_with(notifications, images, media, false)
+    }
+
+    fn frame_with(&self, notifications: bool, images: bool, media: bool, files: bool) -> Frame {
         let mut extensions = vec![
             HYPR_PHONE_EXTENSION.to_string(),
             PHONE_WINDOW_FOCUS_EXTENSION.to_string(),
@@ -286,6 +300,9 @@ impl LocalHello {
         }
         if media {
             extensions.push(MEDIA_REMOTE_EXTENSION.to_string());
+        }
+        if files {
+            extensions.push(FILE_TRANSFER_EXTENSION.to_string());
         }
         Frame::Hello(Hello {
             protocol_version: PROTOCOL_VERSION,
@@ -370,6 +387,22 @@ pub(crate) enum PhoneRequest {
         enabled: bool,
         reply: oneshot::Sender<GrantOutcome>,
     },
+    /// `send-files`: queue files for a phone.
+    SendFiles {
+        device: String,
+        paths: Vec<PathBuf>,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    /// `transfers`: recent transfers, newest first.
+    Transfers {
+        reply: oneshot::Sender<Vec<TransferView>>,
+    },
+    /// `transfer-accept`, `-decline`, `-cancel`, by id prefix.
+    TransferAction {
+        id: String,
+        action: FilesAction,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Internal: a revocation's sessions have finished their cleanup (or were
     /// stopped), so the change can be saved and reported.
     RevocationSettled {
@@ -421,6 +454,8 @@ enum PhoneCommand {
         generation: u64,
         done: Option<oneshot::Sender<()>>,
     },
+    /// Accept, decline or cancel a transfer, or pick up a queued send.
+    Files([u8; 16], FilesAction),
 }
 
 pub(crate) struct PairingOffer {
@@ -461,6 +496,8 @@ struct SessionContext {
     grant_generation: u64,
     /// Both sides do the media remote.
     media: Option<MediaHub>,
+    /// Both sides do file transfer.
+    files: Option<FilesHub>,
     remote_owner: Arc<tokio::sync::Mutex<()>>,
     tray: Option<ReceiverTrayHandle>,
 }
@@ -544,6 +581,7 @@ pub(crate) struct PhoneSessions {
     /// Bumped on every grant change; sessions report it to the phone.
     grant_generation: u64,
     media_hub: Option<MediaHub>,
+    files_hub: Option<FilesHub>,
     /// Makes grant saves fail here, for tests.
     #[cfg(test)]
     save_fault: Option<edge_crypto::SaveFault>,
@@ -575,6 +613,7 @@ impl PhoneSessions {
             tray: None,
             grant_generation: 0,
             media_hub: None,
+            files_hub: None,
             #[cfg(test)]
             save_fault: None,
         }
@@ -592,6 +631,10 @@ impl PhoneSessions {
     /// Shows connected phones in the tray and takes audio requests from it.
     pub async fn set_tray(&mut self, tray: ReceiverTrayHandle) {
         tray.set_phone_requests(self.requests()).await;
+        if let Some(hub) = &self.files_hub {
+            tray.set_received_dir(hub.settings().download_dir.clone())
+                .await;
+        }
         self.tray = Some(tray);
     }
 
@@ -603,6 +646,11 @@ impl PhoneSessions {
     /// Offers the media remote to phones.
     pub fn set_media_hub(&mut self, hub: MediaHub) {
         self.media_hub = Some(hub);
+    }
+
+    /// Offers file transfer to phones.
+    pub fn set_files_hub(&mut self, hub: FilesHub) {
+        self.files_hub = Some(hub);
     }
 
     pub fn set_notification_hub(&mut self, hub: Option<crate::notification_hub::NotificationHub>) {
@@ -690,9 +738,12 @@ impl PhoneSessions {
             .clipboard
             .as_ref()
             .is_some_and(|source| source.config.clipboard.images_enabled);
-        let hello = self
-            .local
-            .frame(self.desktop.is_some(), images, self.media_hub.is_some());
+        let hello = self.local.frame_with(
+            self.desktop.is_some(),
+            images,
+            self.media_hub.is_some(),
+            self.files_hub.is_some(),
+        );
         let notifications = self.desktop.clone().map(|desktop| SessionNotifications {
             desktop,
             mirror: Arc::clone(self.mirrors.entry(fingerprint.clone()).or_default()),
@@ -726,6 +777,10 @@ impl PhoneSessions {
                 .media_hub
                 .clone()
                 .filter(|_| advertises(MEDIA_REMOTE_EXTENSION)),
+            files: self
+                .files_hub
+                .clone()
+                .filter(|_| advertises(FILE_TRANSFER_EXTENSION)),
             remote_owner: self.remote_owner.clone(),
             tray: self.tray.clone(),
         };
@@ -877,6 +932,47 @@ impl PhoneSessions {
                     name,
                 });
                 reply.send(grants).ok();
+            }
+            PhoneRequest::SendFiles {
+                device,
+                paths,
+                reply,
+            } => {
+                let result = self.send_files(&device, &paths, pins);
+                reply.send(result).ok();
+            }
+            PhoneRequest::Transfers { reply } => {
+                let list = self
+                    .files_hub
+                    .as_ref()
+                    .map(FilesHub::list)
+                    .unwrap_or_default();
+                reply.send(list).ok();
+            }
+            PhoneRequest::TransferAction { id, action, reply } => {
+                let result = match self.files_hub.as_ref().and_then(|hub| hub.find(&id)) {
+                    None => Err(format!("no single transfer matches {id}")),
+                    Some(view) => match self.sessions.get(&view.phone) {
+                        Some(running) if !running.task.0.is_finished() => {
+                            running
+                                .commands
+                                .send(PhoneCommand::Files(view.id, action))
+                                .ok();
+                            Ok(())
+                        }
+                        _ if action == FilesAction::Cancel => {
+                            let hub = self.files_hub.as_ref().expect("found in it");
+                            if hub.cancel_queued(view.id) {
+                                hub.modify(view.id, |view| view.state = "cancelled".into());
+                                Ok(())
+                            } else {
+                                Err(format!("{} isn't connected", view.phone_name))
+                            }
+                        }
+                        _ => Err(format!("{} isn't connected", view.phone_name)),
+                    },
+                };
+                reply.send(result).ok();
             }
             PhoneRequest::PeerGrants { target, reply } => {
                 let peer = pins
@@ -1044,6 +1140,36 @@ impl PhoneSessions {
                 })
                 .ok();
         });
+    }
+
+    /// Queues files for a phone that holds the files grant.
+    fn send_files(
+        &mut self,
+        device: &str,
+        paths: &[PathBuf],
+        pins: &PinStore,
+    ) -> Result<String, String> {
+        let hub = self
+            .files_hub
+            .as_ref()
+            .ok_or("file transfer is turned off in this receiver's settings")?;
+        let (name, pinned) =
+            resolve_phone(pins, device).ok_or(format!("no phone called {device} is paired"))?;
+        if !pinned.allows(GRANT_FILES) {
+            return Err(format!(
+                "file transfer isn't allowed for {name}; run `edge-receiver-linux phone-grant \"{name}\" files on`"
+            ));
+        }
+        let id = hub
+            .queue_send(&pinned.fingerprint, &name, paths)
+            .map_err(|error| format!("{error:#}"))?;
+        if let Some(running) = self.sessions.get(&pinned.fingerprint) {
+            running
+                .commands
+                .send(PhoneCommand::Files(id, FilesAction::Wake))
+                .ok();
+        }
+        Ok(hex::encode(&id[..4]))
     }
 
     /// Tells a phone's running session about its new grants. Returns how to
@@ -1286,7 +1412,8 @@ const MAX_PAIRING_SESSIONS: usize = 4;
 const PAIR_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 type PhoneReader = SecureFrameReader<ReadHalf<TcpStream>>;
-type PhoneWriter = SecureFrameWriter<WriteHalf<TcpStream>>;
+/// The session's outgoing frames, written by their own task.
+type PhoneWriter = Outbox;
 
 /// Reads frames until the connection fails. Owned by the session, so
 /// dropping the session also closes the socket.
@@ -1344,6 +1471,8 @@ async fn pair_phone(
             )
             .await
             .ok();
+            // Make sure the phone hears why before the connection closes.
+            let _ = time::timeout(Duration::from_secs(2), writer.flush()).await;
             anyhow::bail!("pairing refused: {}", refusal.message());
         }
     }
@@ -1365,6 +1494,10 @@ async fn run_phone_session(
     let (reader, mut writer) = SecureFrameSession::new(session).split();
     writer.write(&hello).await.context("failed to send Hello")?;
     let (mut frames, _reader_task) = spawn_phone_reader(reader);
+    // From here on, frames are queued and one task writes them in order of
+    // priority, so a long write never holds up this loop.
+    let (mut writer, _writer_task) = Outbox::start(writer);
+    let mut written = writer.progress();
     let mut phone = match entry {
         Entry::Pinned(phone) => phone,
         Entry::Pairing => pair_phone(&mut frames, &mut writer, &context).await?,
@@ -1459,6 +1592,24 @@ async fn run_phone_session(
     let mut media: Option<PhoneMedia> = None;
     let mut media_pace = time::interval(Duration::from_millis(2));
     media_pace.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    // File transfer, while negotiated and granted. An unfinished send goes
+    // back to the hub when the session ends, however it ends.
+    let mut files = FilesSlot(None);
+    let mut files_tick = time::interval(Duration::from_secs(1));
+    files_tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    if let Some(hub) = &context.files
+        && phone.allows(GRANT_FILES)
+    {
+        match PhoneFiles::start(hub.clone(), &context.fingerprint, &context.name) {
+            Ok((started, out)) => {
+                files.0 = Some(started);
+                send_files(&writer, out.control)?;
+            }
+            Err(error) => {
+                tracing::warn!(%error, phone = %context.name, "file transfer unavailable")
+            }
+        }
+    }
     let dead = time::sleep(timings.dead_after);
     tokio::pin!(dead);
 
@@ -1482,6 +1633,12 @@ async fn run_phone_session(
                 PhoneCommand::Audio(Some(direction)) if context.accepts_audio_invite => {
                     send(&mut writer, &Frame::Phone(PhoneEvent::AudioInvite { direction })).await?;
                 }
+                PhoneCommand::Files(id, action) => {
+                    if let Some(running) = files.0.as_mut() {
+                        let out = running.act(id, action).await;
+                        send_files(&writer, out.control)?;
+                    }
+                }
                 PhoneCommand::Audio(Some(_)) => {
                     tracing::debug!(phone = %context.name, "phone can't be asked to start audio");
                 }
@@ -1500,10 +1657,22 @@ async fn run_phone_session(
                         || !context.accepts_grants;
                     let media_revoked = phone.allows(GRANT_MEDIA) && !updated.allows(GRANT_MEDIA);
                     let media_granted = !phone.allows(GRANT_MEDIA) && updated.allows(GRANT_MEDIA);
+                    let files_revoked = phone.allows(GRANT_FILES) && !updated.allows(GRANT_FILES);
+                    let files_granted = !phone.allows(GRANT_FILES) && updated.allows(GRANT_FILES);
                     phone = updated;
-                    // Stop before acknowledging: nothing for it is sent after.
-                    if media_revoked && let Some(running) = media.take() {
-                        running.stop().await;
+                    // Stop before acknowledging: nothing for it is sent after,
+                    // queued or not.
+                    if media_revoked {
+                        if let Some(running) = media.take() {
+                            running.stop().await;
+                        }
+                        writer.purge("media").await;
+                    }
+                    if files_revoked {
+                        if let Some(running) = files.0.take() {
+                            running.revoke();
+                        }
+                        writer.purge("files").await;
                     }
                     if let Some(tray) = &context.tray {
                         tray.phone_grants(context.fingerprint.clone(), phone.grant_names()).await;
@@ -1518,6 +1687,18 @@ async fn run_phone_session(
                     if let Some(done) = done {
                         done.send(()).ok();
                     }
+                    if files_granted
+                        && !reconnect
+                        && let Some(hub) = &context.files
+                    {
+                        match PhoneFiles::start(hub.clone(), &context.fingerprint, &context.name) {
+                            Ok((started, out)) => {
+                                files.0 = Some(started);
+                                send_files(&writer, out.control)?;
+                            }
+                            Err(error) => tracing::warn!(%error, "file transfer unavailable"),
+                        }
+                    }
                     if media_granted
                         && !reconnect
                         && media_wanted != MediaSubscription::Off
@@ -1526,7 +1707,7 @@ async fn run_phone_session(
                         let (started, frames) = PhoneMedia::start(hub.clone(), media_wanted).await;
                         media = Some(started);
                         for frame in frames {
-                            send(&mut writer, &frame).await?;
+                            send_media(&writer, frame)?;
                         }
                     }
                     if reconnect {
@@ -1535,18 +1716,32 @@ async fn run_phone_session(
                     }
                 }
             },
-            Some(event) = crate::phone_remote_view::changed(&mut remote) => {
+            // Frames take video's bulk turns; the source waits for its slot.
+            Some(event) = crate::phone_remote_view::changed(&mut remote), if writer.bulk_free(BulkClass::Video) => {
                 let stopped = matches!(&event, PhoneEvent::RemoteViewStatus { active: false, .. });
-                send(&mut writer, &Frame::Phone(event)).await?;
+                let bulk = matches!(
+                    &event,
+                    PhoneEvent::RemoteViewFrame(_)
+                        | PhoneEvent::RemoteViewFrameChunk { .. }
+                        | PhoneEvent::RemoteVideoFrame { .. }
+                );
+                if bulk {
+                    writer
+                        .bulk(BulkClass::Video, Frame::Phone(event), Some("remote"))
+                        .map_err(anyhow::Error::msg)?;
+                } else {
+                    send(&mut writer, &Frame::Phone(event)).await?;
+                }
                 if stopped { remote = None; }
             }
             Some(sample) = crate::phone_window_focus::changed(&mut focus) => {
                 focus_sequence += 1;
-                send(&mut writer, &Frame::Phone(PhoneEvent::WindowFocusUpdate {
+                // Only the newest focus matters if several are queued.
+                writer.latest(("window-focus", 0), Frame::Phone(PhoneEvent::WindowFocusUpdate {
                     sequence: focus_sequence,
                     sampled_at_ms: sample.sampled_at_ms,
                     state: sample.state,
-                })).await?;
+                }), None).map_err(anyhow::Error::msg)?;
             }
             Some((generation, reason)) = audio_stopped.recv() => {
                 if audio.as_ref().is_some_and(|running| running.generation == generation) {
@@ -1560,17 +1755,39 @@ async fn run_phone_session(
             }
             frames = media_next(&mut media) => {
                 for frame in frames {
-                    send(&mut writer, &frame).await?;
+                    send_media(&writer, frame)?;
                 }
             }
-            // Artwork chunks go out one at a time between other frames.
-            _ = media_pace.tick(), if media.as_ref().is_some_and(PhoneMedia::has_art_to_send) => {
+            // Artwork chunks take artwork's bulk turns, one at a time.
+            _ = media_pace.tick(), if media.as_ref().is_some_and(PhoneMedia::has_art_to_send)
+                && writer.bulk_free(BulkClass::Artwork) => {
                 if let Some(frame) = media.as_mut().and_then(PhoneMedia::next_art_chunk) {
-                    send(&mut writer, &frame).await?;
+                    send_media(&writer, frame)?;
                 }
             }
+            _ = files_tick.tick(), if files.0.is_some() => {
+                if let Some(running) = files.0.as_mut() {
+                    let out = running.tick().await;
+                    send_files(&writer, out.control)?;
+                }
+            }
+            // File data takes the files bulk turn, when credit and pacing allow.
+            () = sleep_until_or_never(files.0.as_ref().and_then(PhoneFiles::next_data_at)),
+                if writer.bulk_free(BulkClass::Files) => {
+                if let Some(running) = files.0.as_mut()
+                    && let Some(frame) = running.next_data().await
+                {
+                    writer.bulk(BulkClass::Files, frame, Some("files")).map_err(anyhow::Error::msg)?;
+                }
+            }
+            reason = writer.closed() => {
+                anyhow::bail!("couldn't write to the phone: {reason}");
+            }
+            // A frame went out: a bulk slot may be free again.
+            _ = written.changed() => {}
             // Image chunks go out between other frames.
-            _ = image_pace.tick(), if clipboard.as_ref().is_some_and(|sync| sync.state.outgoing.is_some()) => {
+            _ = image_pace.tick(), if clipboard.as_ref().is_some_and(|sync| sync.state.outgoing.is_some())
+                && writer.bulk_free(BulkClass::Clipboard) => {
                 let Some(sync) = clipboard.as_mut() else { continue };
                 if let Err(error) = sync.state.send_next_image_frame(&mut writer).await {
                     tracing::warn!(%error, phone = %context.name, "couldn't send clipboard image to phone");
@@ -1612,6 +1829,7 @@ async fn run_phone_session(
                     Err(error) => return Err(error),
                 };
                 dead.as_mut().reset(Instant::now() + timings.dead_after);
+                writer.record_received(&frame);
                 match classify_phone_frame(&frame) {
                     PhoneFrame::Heartbeat(sequence) if sequence & RECEIVER_PING_BIT == 0 => {
                         send(&mut writer, &frame).await?;
@@ -1767,6 +1985,25 @@ async fn run_phone_session(
                         }
                     }
                     PhoneFrame::AudioStopped => audio = None,
+                    PhoneFrame::File(event) => {
+                        let event = *event;
+                        anyhow::ensure!(context.files.is_some(), "file transfer was not negotiated");
+                        match files.0.as_mut() {
+                            Some(running) => {
+                                let out = running.handle(event).await;
+                                send_files(&writer, out.control)?;
+                            }
+                            // Not granted: refuse offers, ignore the rest.
+                            None => {
+                                if let PhoneEvent::FileOfferEnd { transfer_id } = event {
+                                    send(&mut writer, &Frame::Phone(PhoneEvent::FileDecision {
+                                        transfer_id,
+                                        outcome: FileDecisionOutcome::Rejected(FileRejection::NotPermitted),
+                                    })).await?;
+                                }
+                            }
+                        }
+                    }
                     PhoneFrame::MediaSubscribe(mode) => {
                         let Some(hub) = &context.media else {
                             anyhow::bail!("media remote was not negotiated");
@@ -1787,7 +2024,7 @@ async fn run_phone_session(
                             }
                         };
                         for frame in frames {
-                            send(&mut writer, &frame).await?;
+                            send_media(&writer, frame)?;
                         }
                     }
                     PhoneFrame::MediaArtworkRequest(hash) => {
@@ -1834,6 +2071,36 @@ async fn run_phone_session(
     }
 }
 
+/// Holds the session's file transfers; hands an unfinished send back to the
+/// hub when the session ends.
+struct FilesSlot(Option<PhoneFiles>);
+
+impl Drop for FilesSlot {
+    fn drop(&mut self) {
+        if let Some(files) = self.0.take() {
+            files.stop();
+        }
+    }
+}
+
+/// File control frames, tagged so a revocation drops them.
+fn send_files(writer: &PhoneWriter, frames: Vec<Frame>) -> Result<()> {
+    for frame in frames {
+        writer
+            .control_tagged(frame, Some("files"))
+            .map_err(anyhow::Error::msg)
+            .context("failed to write to phone")?;
+    }
+    Ok(())
+}
+
+async fn sleep_until_or_never(at: Option<std::time::Instant>) {
+    match at {
+        Some(at) => time::sleep_until(Instant::from_std(at)).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn media_next(media: &mut Option<PhoneMedia>) -> Vec<Frame> {
     match media {
         Some(media) => media.next().await,
@@ -1843,8 +2110,25 @@ async fn media_next(media: &mut Option<PhoneMedia>) -> Vec<Frame> {
 
 async fn send(writer: &mut PhoneWriter, frame: &Frame) -> Result<()> {
     writer
-        .write(frame)
-        .await
+        .control(frame.clone())
+        .map_err(anyhow::Error::msg)
+        .context("failed to write to phone")
+}
+
+/// Media frames: state as latest-value per player, artwork in its bulk
+/// turn, the rest as control; all tagged so a revocation can drop them.
+fn send_media(writer: &PhoneWriter, frame: Frame) -> Result<()> {
+    let queued = match &frame {
+        Frame::Phone(PhoneEvent::MediaState { state, .. }) => {
+            writer.latest(("media-state", state.player_id), frame, Some("media"))
+        }
+        Frame::Phone(PhoneEvent::MediaArtwork { .. }) => writer
+            .bulk(BulkClass::Artwork, frame, Some("media"))
+            .map(drop),
+        _ => writer.control_tagged(frame, Some("media")),
+    };
+    queued
+        .map_err(anyhow::Error::msg)
         .context("failed to write to phone")
 }
 
@@ -1922,6 +2206,7 @@ pub(crate) async fn assert_history_failure_keeps_phone_connected(
             accepts_grants: false,
             grant_generation: 0,
             media: None,
+            files: None,
             remote_owner: Arc::default(),
             tray: None,
         };
@@ -2172,6 +2457,7 @@ mod tests {
                 accepts_grants: false,
                 grant_generation: 0,
                 media: None,
+                files: None,
                 remote_owner: Arc::default(),
                 tray: None,
             };
@@ -2828,6 +3114,15 @@ mod tests {
         accepts_grants: bool,
         media: Option<MediaHub>,
     ) -> GrantHarness {
+        start_hub_session(extra, accepts_grants, media, None).await
+    }
+
+    async fn start_hub_session(
+        extra: &[&str],
+        accepts_grants: bool,
+        media: Option<MediaHub>,
+        files_hub: Option<FilesHub>,
+    ) -> GrantHarness {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pins.toml");
         let phone_identity = IdentityKey::generate().unwrap();
@@ -2846,6 +3141,10 @@ mod tests {
         let media_negotiated = media.is_some();
         if let Some(hub) = media {
             phones.set_media_hub(hub);
+        }
+        let files_negotiated = files_hub.is_some();
+        if let Some(hub) = files_hub {
+            phones.set_files_hub(hub);
         }
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2869,6 +3168,9 @@ mod tests {
         }
         if media_negotiated {
             extensions.push(MEDIA_REMOTE_EXTENSION.to_string());
+        }
+        if files_negotiated {
+            extensions.push(FILE_TRANSFER_EXTENSION.to_string());
         }
         phones.start(
             session,
@@ -3431,5 +3733,292 @@ mod tests {
         })
         .await;
         assert!(quiet.is_err(), "sent after revocation: {quiet:?}");
+    }
+
+    // ---- File transfer ----
+
+    fn files_hub(dir: &Path) -> FilesHub {
+        FilesHub::new(crate::files_hub::FilesSettings {
+            download_dir: dir.join("Downloads/hyprKvm"),
+            records_dir: dir.join("state/files"),
+            limits: edge_files::manifest::Limits::default(),
+            mode: edge_protocol::FilesMode::AutoAccept,
+            label: "Downloads/hyprKvm on laptop".into(),
+        })
+    }
+
+    /// A source in memory, for the phone's side.
+    struct Bytes(Vec<u8>);
+
+    impl edge_files::sender::Source for Bytes {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let start = (offset as usize).min(self.0.len());
+            let n = (self.0.len() - start).min(buf.len());
+            buf[..n].copy_from_slice(&self.0[start..start + n]);
+            Ok(n)
+        }
+
+        fn unchanged(&mut self) -> std::io::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    fn file_frame(event: &PhoneEvent) -> bool {
+        matches!(
+            event,
+            PhoneEvent::FileDecision { .. }
+                | PhoneEvent::FileReplayPage { .. }
+                | PhoneEvent::FileReplayEnd { .. }
+                | PhoneEvent::FileCredit { .. }
+                | PhoneEvent::FileResult { .. }
+                | PhoneEvent::FileCancel { .. }
+                | PhoneEvent::FileProbeAck { .. }
+        )
+    }
+
+    /// Plays the phone's side of a send until it finishes or fails.
+    async fn phone_sends(
+        phone: &mut NoiseSession<TcpStream>,
+        sender: &mut edge_files::sender::Sender,
+    ) -> Vec<edge_files::sender::Update> {
+        let now = || crate::files_hub::unix_ms();
+        let mut updates = Vec::new();
+        for frame in sender.offer(now()) {
+            write_secure_frame(phone, &frame).await.unwrap();
+        }
+        let deadline = time::Instant::now() + Duration::from_secs(20);
+        while !sender.is_finished() {
+            assert!(
+                time::Instant::now() < deadline,
+                "the send never finished: {updates:?}"
+            );
+            let read = time::timeout(Duration::from_millis(20), read_secure_frame(phone)).await;
+            if let Ok(frame) = read {
+                match frame.unwrap() {
+                    Frame::Phone(event) if file_frame(&event) => {
+                        for out in sender.handle(event, now()) {
+                            match out {
+                                edge_files::sender::Out::Send(frame) => {
+                                    write_secure_frame(phone, &frame).await.unwrap()
+                                }
+                                edge_files::sender::Out::Update(update) => updates.push(update),
+                            }
+                        }
+                    }
+                    Frame::Heartbeat(beat) if beat.sequence & RECEIVER_PING_BIT != 0 => {
+                        write_secure_frame(phone, &Frame::Heartbeat(beat))
+                            .await
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            let mut outs = sender.tick(now());
+            outs.extend(std::iter::from_fn(|| sender.next_chunk(now())));
+            for out in outs {
+                match out {
+                    edge_files::sender::Out::Send(frame) => {
+                        write_secure_frame(phone, &frame).await.unwrap()
+                    }
+                    edge_files::sender::Out::Update(update) => updates.push(update),
+                }
+            }
+        }
+        updates
+    }
+
+    #[tokio::test]
+    async fn a_phone_sends_files_into_the_download_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = files_hub(dir.path());
+        let mut harness = start_hub_session(&["files"], true, None, Some(hub.clone())).await;
+        let info = wait_event(&mut harness.phone, "FilesInfo", |e| {
+            matches!(e, PhoneEvent::FilesInfo { .. })
+        })
+        .await;
+        assert!(
+            matches!(info, PhoneEvent::FilesInfo { destination_label, .. } if destination_label.contains("hyprKvm"))
+        );
+
+        let photo: Vec<u8> = (0..300_000_u32).map(|n| (n % 251) as u8).collect();
+        let files = vec![edge_files::sender::OutgoingFile {
+            entry: edge_protocol::ManifestEntry {
+                index: 0,
+                name: "IMG_0001.jpg".into(),
+                size: photo.len() as u64,
+                mime: "image/jpeg".into(),
+                modified_ms: 1,
+            },
+            source: Box::new(Bytes(photo.clone())),
+        }];
+        let mut sender =
+            edge_files::sender::Sender::new([5; 16], files, crate::files_hub::unix_ms());
+        let updates = phone_sends(&mut harness.phone, &mut sender).await;
+        assert!(
+            updates
+                .iter()
+                .any(|u| matches!(u, edge_files::sender::Update::Finished { .. })),
+            "{updates:?}"
+        );
+        let saved = std::fs::read(dir.path().join("Downloads/hyprKvm/IMG_0001.jpg")).unwrap();
+        assert_eq!(saved, photo);
+        let listed = hub.list();
+        assert!(
+            listed[0].incoming && listed[0].state.starts_with("saved to"),
+            "{listed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_the_grant_offers_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = start_hub_session(&[], true, None, Some(files_hub(dir.path()))).await;
+        granted(next_event(&mut harness.phone).await);
+        let files = vec![edge_files::sender::OutgoingFile {
+            entry: edge_protocol::ManifestEntry {
+                index: 0,
+                name: "a".into(),
+                size: 1,
+                mime: "x".into(),
+                modified_ms: 0,
+            },
+            source: Box::new(Bytes(vec![1])),
+        }];
+        let mut sender = edge_files::sender::Sender::new([6; 16], files, 0);
+        for frame in sender.offer(0) {
+            write_secure_frame(&mut harness.phone, &frame)
+                .await
+                .unwrap();
+        }
+        let refused = wait_event(&mut harness.phone, "a decision", |e| {
+            matches!(e, PhoneEvent::FileDecision { .. })
+        })
+        .await;
+        assert_eq!(
+            refused,
+            PhoneEvent::FileDecision {
+                transfer_id: [6; 16],
+                outcome: FileDecisionOutcome::Rejected(FileRejection::NotPermitted),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn the_computer_sends_files_to_the_phone_and_revocation_stops_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = files_hub(dir.path());
+        let mut harness = start_hub_session(&["files"], true, None, Some(hub.clone())).await;
+        let source = dir.path().join("report.pdf");
+        let body: Vec<u8> = (0..500_000_u32).map(|n| (n % 241) as u8).collect();
+        std::fs::write(&source, &body).unwrap();
+
+        // `send-files` through the receiver loop.
+        let (reply, queued) = oneshot::channel();
+        harness
+            .phones
+            .handle_request(
+                PhoneRequest::SendFiles {
+                    device: "Pixel".into(),
+                    paths: vec![source.clone()],
+                    reply,
+                },
+                &mut harness.pins,
+                &harness.path,
+            )
+            .await;
+        let id = queued.await.unwrap().unwrap();
+        assert_eq!(id.len(), 8);
+
+        // The phone receives with the shared engine, in memory.
+        let mut phone_receiver = edge_files::receiver::Receiver::new(
+            edge_files::storage::MemStorage::new(),
+            "computer",
+            edge_files::receiver::Config {
+                limits: edge_files::manifest::Limits::default(),
+                mode: edge_protocol::FilesMode::AutoAccept,
+            },
+            0,
+        )
+        .unwrap();
+        let deadline = time::Instant::now() + Duration::from_secs(20);
+        let mut finished = false;
+        while !finished {
+            assert!(time::Instant::now() < deadline, "never finished");
+            let frame = next_event(&mut harness.phone).await;
+            let Frame::Phone(event) = frame else { continue };
+            if !matches!(
+                event,
+                PhoneEvent::FileOfferStart { .. }
+                    | PhoneEvent::FileOfferPage { .. }
+                    | PhoneEvent::FileOfferEnd { .. }
+                    | PhoneEvent::FileChunk { .. }
+                    | PhoneEvent::FileDone { .. }
+                    | PhoneEvent::FileProbe { .. }
+            ) {
+                continue;
+            }
+            for out in phone_receiver.handle(event, crate::files_hub::unix_ms()) {
+                match out {
+                    edge_files::receiver::Out::Send(frame) => {
+                        write_secure_frame(&mut harness.phone, &frame)
+                            .await
+                            .unwrap();
+                    }
+                    edge_files::receiver::Out::Update(edge_files::receiver::Update::Finished {
+                        ..
+                    }) => {
+                        finished = true;
+                    }
+                    edge_files::receiver::Out::Update(_) => {}
+                }
+            }
+        }
+        assert_eq!(
+            phone_receiver.storage().published_files()["report.pdf"],
+            body
+        );
+
+        // Revoke while a second send is underway: nothing more after.
+        let (reply, queued) = oneshot::channel();
+        harness
+            .phones
+            .handle_request(
+                PhoneRequest::SendFiles {
+                    device: "Pixel".into(),
+                    paths: vec![source],
+                    reply,
+                },
+                &mut harness.pins,
+                &harness.path,
+            )
+            .await;
+        queued.await.unwrap().unwrap();
+        wait_event(&mut harness.phone, "the second offer", |e| {
+            matches!(e, PhoneEvent::FileOfferEnd { .. })
+        })
+        .await;
+        assert_eq!(
+            harness.set("files", false, None).await,
+            GrantOutcome::Ok { warning: None }
+        );
+        loop {
+            if let Frame::Phone(PhoneEvent::GrantsChanged { features, .. }) =
+                next_event(&mut harness.phone).await
+            {
+                assert!(!features.contains(&"files".to_string()));
+                break;
+            }
+        }
+        let quiet = time::timeout(Duration::from_millis(500), async {
+            loop {
+                if let Frame::Phone(event) = next_event(&mut harness.phone).await
+                    && format!("{event:?}").starts_with("File")
+                {
+                    return event;
+                }
+            }
+        })
+        .await;
+        assert!(quiet.is_err(), "file frame after revocation: {quiet:?}");
     }
 }

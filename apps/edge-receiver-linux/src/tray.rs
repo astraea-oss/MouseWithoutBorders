@@ -156,6 +156,11 @@ impl ReceiverTrayHandle {
         let _ = self.commands.send(command);
     }
 
+    /// Where received files go, for "Open received files".
+    pub async fn set_received_dir(&self, dir: std::path::PathBuf) {
+        self.update(move |tray| tray.received_dir = Some(dir)).await;
+    }
+
     /// Lets the menu pair phones and route audio to them.
     pub async fn set_phone_requests(&self, requests: mpsc::UnboundedSender<PhoneRequest>) {
         self.update(move |tray| tray.phone_requests = Some(requests))
@@ -495,6 +500,8 @@ pub struct ReceiverTray {
     phones: Vec<TrayPhone>,
     /// Set once phone sessions run, which also shows "Add phone…".
     phone_requests: Option<mpsc::UnboundedSender<PhoneRequest>>,
+    /// Where received files go, when file transfer is on.
+    received_dir: Option<std::path::PathBuf>,
     command_tx: mpsc::UnboundedSender<TrayCommand>,
 }
 
@@ -589,6 +596,36 @@ impl ksni::Tray for ReceiverTray {
                 }
                 .into()
             }));
+            if self.received_dir.is_some() {
+                let fingerprint = phone.fingerprint.clone();
+                let name = phone.name.clone();
+                let allowed = phone
+                    .grants
+                    .iter()
+                    .any(|held| held == edge_crypto::GRANT_FILES);
+                submenu.push(MenuItem::Separator);
+                submenu.push(
+                    StandardItem {
+                        label: if allowed {
+                            format!("Send files to {name}…")
+                        } else {
+                            "Send files… (allow file transfer first)".to_string()
+                        },
+                        enabled: allowed,
+                        activate: Box::new(move |tray: &mut Self| tray.send_files(&fingerprint)),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+                submenu.push(
+                    StandardItem {
+                        label: "Open received files".to_string(),
+                        activate: Box::new(|tray: &mut Self| tray.open_received()),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
             SubMenu {
                 icon_data: tagged_png(menu_icon_png(MenuIcon::Phone), &line),
                 label: line,
@@ -698,6 +735,7 @@ impl ReceiverTray {
             last_error: None,
             phones: Vec::new(),
             phone_requests: None,
+            received_dir: None,
             command_tx,
         }
     }
@@ -925,6 +963,42 @@ impl ReceiverTray {
                     .command_tx
                     .send(TrayCommand::SetAudio(AudioChoice::Off));
             }
+        }
+    }
+
+    /// Lets the user pick files, then queues them for the phone.
+    fn send_files(&self, fingerprint: &str) {
+        let Some(requests) = self.phone_requests.clone() else {
+            return;
+        };
+        let device = fingerprint.to_string();
+        tokio::spawn(async move {
+            let paths = match crate::portal::pick_files("Send files to phone").await {
+                Ok(paths) if paths.is_empty() => return,
+                Ok(paths) => paths,
+                Err(error) => {
+                    tracing::warn!(%error, "file chooser unavailable");
+                    return;
+                }
+            };
+            let (reply, queued) = tokio::sync::oneshot::channel();
+            let _ = requests.send(PhoneRequest::SendFiles {
+                device,
+                paths,
+                reply,
+            });
+            match queued.await {
+                Ok(Ok(id)) => tracing::info!(%id, "files queued for the phone"),
+                Ok(Err(error)) => tracing::warn!(%error, "couldn't queue files"),
+                Err(_) => {}
+            }
+        });
+    }
+
+    fn open_received(&self) {
+        if let Some(dir) = &self.received_dir {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
         }
     }
 

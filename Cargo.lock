@@ -1139,6 +1139,7 @@ dependencies = [
  "edge-clipboard",
  "edge-common",
  "edge-crypto",
+ "edge-files",
  "edge-geometry",
  "edge-linux-audio",
  "edge-linux-input",

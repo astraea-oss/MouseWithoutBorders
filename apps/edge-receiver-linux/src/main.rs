@@ -89,6 +89,7 @@ mod acceptor;
 mod clipboard_hub;
 mod control;
 mod control_link;
+mod files_hub;
 mod media_art_fetch;
 mod media_cli;
 mod media_hub;
@@ -101,6 +102,7 @@ mod notification_setup;
 mod notifications;
 mod phone;
 mod phone_audio;
+mod phone_files;
 mod phone_media;
 mod phone_pairing;
 #[cfg(target_os = "linux")]
@@ -108,6 +110,7 @@ mod phone_projection;
 mod phone_remote_video;
 mod phone_remote_view;
 mod phone_window_focus;
+mod portal;
 mod tray;
 use tray::{ControllerChoice, ReceiverTrayHandle, TrayCommand};
 
@@ -3465,6 +3468,15 @@ async fn start_phone_sessions(
         None
     };
     phones.set_media_hub(media_hub::MediaHub::new(art_fetcher));
+    if config.files.enabled {
+        phones.set_files_hub(files_hub::FilesHub::new(
+            files_hub::FilesSettings::from_config(
+                &config.files,
+                &config.device_name,
+                &edge_common::default_state_dir(),
+            ),
+        ));
+    }
     if notifications.hub.is_some()
         && let Some(shell) = notification_setup::detect_shell()
         && std::fs::read_to_string(&shell)
@@ -5342,7 +5354,7 @@ impl ReceiverClipboardState {
     async fn handle_event(
         &mut self,
         config: &AppConfig,
-        writer: &mut ScheduledNoiseWriter,
+        writer: &mut impl FrameSink,
         event: ClipboardEvent,
     ) -> Result<bool> {
         match event {
@@ -5452,7 +5464,7 @@ impl ReceiverClipboardState {
     async fn handle_text_offer(
         &mut self,
         config: &AppConfig,
-        writer: &mut ScheduledNoiseWriter,
+        writer: &mut impl FrameSink,
         remote_text: String,
     ) -> Result<()> {
         let remote_item = ClipboardItem::Text(remote_text.clone());
@@ -5480,7 +5492,7 @@ impl ReceiverClipboardState {
     async fn send_local_offer(
         &mut self,
         config: &AppConfig,
-        writer: &mut ScheduledNoiseWriter,
+        writer: &mut impl FrameSink,
     ) -> Result<bool> {
         let current = read_clipboard_item(&config.clipboard).await?;
         self.offer_item(config, writer, current, true).await
@@ -5489,7 +5501,7 @@ impl ReceiverClipboardState {
     async fn send_local_text_offer(
         &mut self,
         config: &AppConfig,
-        writer: &mut ScheduledNoiseWriter,
+        writer: &mut impl FrameSink,
     ) -> Result<bool> {
         let Some(text) = read_clipboard_text(&config.clipboard).await? else {
             return Ok(false);
@@ -5506,7 +5518,7 @@ impl ReceiverClipboardState {
     async fn send_changed_offer(
         &mut self,
         config: &AppConfig,
-        writer: &mut ScheduledNoiseWriter,
+        writer: &mut impl FrameSink,
     ) -> Result<bool> {
         let current = read_clipboard_item(&config.clipboard).await?;
         self.offer_item(config, writer, current, false).await
@@ -5515,7 +5527,7 @@ impl ReceiverClipboardState {
     async fn offer_item(
         &mut self,
         config: &AppConfig,
-        writer: &mut ScheduledNoiseWriter,
+        writer: &mut impl FrameSink,
         current: Option<ClipboardItem>,
         force: bool,
     ) -> Result<bool> {
@@ -5556,7 +5568,7 @@ impl ReceiverClipboardState {
     /// skipped with a warning instead of failing the session.
     async fn send_text(
         &mut self,
-        writer: &mut ScheduledNoiseWriter,
+        writer: &mut impl FrameSink,
         sequence: u64,
         text: String,
     ) -> Result<bool> {
@@ -5588,7 +5600,7 @@ impl ReceiverClipboardState {
         Ok(true)
     }
 
-    async fn cancel_outgoing(&mut self, writer: &mut ScheduledNoiseWriter) -> Result<()> {
+    async fn cancel_outgoing(&mut self, writer: &mut impl FrameSink) -> Result<()> {
         if let Some(active) = self.outgoing.take() {
             write_secure_frame_writer(
                 writer,
@@ -5604,7 +5616,7 @@ impl ReceiverClipboardState {
         self.next_transfer_id
     }
 
-    async fn send_next_image_frame(&mut self, writer: &mut ScheduledNoiseWriter) -> Result<bool> {
+    async fn send_next_image_frame(&mut self, writer: &mut impl FrameSink) -> Result<bool> {
         let Some(transfer) = self.outgoing.as_mut() else {
             return Ok(false);
         };
@@ -5930,9 +5942,43 @@ async fn write_secure_frame(session: &mut NoiseSession<TcpStream>, frame: &Frame
     Ok(())
 }
 
-async fn write_secure_frame_writer(writer: &mut ScheduledNoiseWriter, frame: &Frame) -> Result<()> {
-    writer.write(frame).await?;
-    Ok(())
+/// Where a session's frames go: written inline (computer sessions) or
+/// queued for a writer task (phone sessions).
+pub(crate) trait FrameSink: Send {
+    fn send_frame(&mut self, frame: &Frame)
+    -> impl std::future::Future<Output = Result<()>> + Send;
+}
+
+impl FrameSink for ScheduledNoiseWriter {
+    async fn send_frame(&mut self, frame: &Frame) -> Result<()> {
+        self.write(frame).await?;
+        Ok(())
+    }
+}
+
+impl FrameSink for edge_protocol::outbox::Outbox {
+    /// Clipboard chunks take the clipboard's bulk turn; everything else is
+    /// control. The session only offers a chunk when that slot is free.
+    async fn send_frame(&mut self, frame: &Frame) -> Result<()> {
+        use edge_protocol::scheduler::BulkClass;
+        let chunk = matches!(
+            frame,
+            Frame::Clipboard(ClipboardEvent::ImageChunk { .. } | ClipboardEvent::TextChunk { .. })
+        );
+        if chunk
+            && self
+                .bulk(BulkClass::Clipboard, frame.clone(), Some("clipboard"))
+                .map_err(anyhow::Error::msg)?
+        {
+            return Ok(());
+        }
+        self.control_tagged(frame.clone(), chunk.then_some("clipboard"))
+            .map_err(anyhow::Error::msg)
+    }
+}
+
+async fn write_secure_frame_writer(writer: &mut impl FrameSink, frame: &Frame) -> Result<()> {
+    writer.send_frame(frame).await
 }
 
 async fn read_secure_frame(session: &mut NoiseSession<TcpStream>) -> Result<Frame> {
