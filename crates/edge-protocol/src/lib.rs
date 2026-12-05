@@ -1,4 +1,9 @@
 use edge_common::Role;
+
+pub mod outbox;
+pub mod scheduler;
+
+pub use scheduler::{ImageTransferSchedule, MAX_HIGH_PRIORITY_FRAMES_BEFORE_IMAGE_CHUNK};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -66,6 +71,16 @@ pub const PHONE_GRANTS_EXTENSION: &str = "phone-grants-v1";
 /// Both peers: the phone sees and controls the computer's media players
 /// (`Media*` [`PhoneEvent`]s). Needs the phone's `media` grant.
 pub const MEDIA_REMOTE_EXTENSION: &str = "media-remote-v1";
+/// Both peers: files move over this session (`File*` [`PhoneEvent`]s).
+/// Needs the phone's `files` grant.
+pub const FILE_TRANSFER_EXTENSION: &str = "file-transfer-v1";
+/// File chunk payload.
+pub const FILE_CHUNK_BYTES: usize = 56 * 1024;
+/// Offer and replay pages are filled up to about this encoded size.
+pub const FILE_PAGE_BYTES: usize = 48 * 1024;
+/// Longest file name, in UTF-8 bytes, and MIME type.
+pub const FILE_NAME_MAX_BYTES: usize = 255;
+pub const FILE_MIME_MAX_BYTES: usize = 127;
 /// Artwork chunk payload, like remote view chunks.
 pub const MEDIA_ARTWORK_CHUNK_BYTES: usize = 56 * 1024;
 /// Largest artwork thumbnail.
@@ -368,6 +383,164 @@ pub enum PhoneEvent {
         request_id: u64,
         error: Option<MediaCommandError>,
     },
+    /// Receiver of files → sender, with [`FILE_TRANSFER_EXTENSION`]: where
+    /// files go and the limits. Sent after negotiation and on change.
+    FilesInfo {
+        /// Display text only, e.g. "Downloads/hyprKvm on Tera".
+        destination_label: String,
+        max_file_bytes: u64,
+        max_batch_files: u32,
+        mode: FilesMode,
+    },
+    /// Sender → receiver: a batch begins. `transfer_id` is random; offering
+    /// the same id again resumes it.
+    FileOfferStart {
+        transfer_id: [u8; 16],
+        file_count: u32,
+        total_bytes: u64,
+        /// SHA-256 of the canonical manifest (see [`manifest_bytes`]).
+        manifest_sha256: [u8; 32],
+    },
+    /// Sender → receiver: the next manifest entries, in index order.
+    FileOfferPage {
+        transfer_id: [u8; 16],
+        entries: Vec<ManifestEntry>,
+    },
+    /// Sender → receiver: the manifest is complete.
+    FileOfferEnd {
+        transfer_id: [u8; 16],
+    },
+    /// Receiver → sender.
+    FileDecision {
+        transfer_id: [u8; 16],
+        outcome: FileDecisionOutcome,
+    },
+    /// Receiver → sender, for a re-offered transfer: where each file stands.
+    FileReplayPage {
+        transfer_id: [u8; 16],
+        results: Vec<ReplayEntry>,
+    },
+    /// Receiver → sender: every replay state was sent; credit may follow.
+    FileReplayEnd {
+        transfer_id: [u8; 16],
+    },
+    /// Receiver → sender: permission to send this many more bytes.
+    FileCredit {
+        transfer_id: [u8; 16],
+        bytes: u64,
+    },
+    /// Sender → receiver: file data, strictly in order, within credit.
+    FileChunk {
+        transfer_id: [u8; 16],
+        index: u32,
+        offset: u64,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+    },
+    /// Sender → receiver: one file is complete.
+    FileDone {
+        transfer_id: [u8; 16],
+        index: u32,
+        sha256: [u8; 32],
+    },
+    /// Receiver → sender: how one file ended.
+    FileResult {
+        transfer_id: [u8; 16],
+        index: u32,
+        outcome: FileOutcome,
+    },
+    /// Either way: the transfer ends.
+    FileCancel {
+        transfer_id: [u8; 16],
+        reason: FileCancelReason,
+    },
+    /// Sender → receiver while sending: measures control-lane round trips.
+    FileProbe {
+        nonce: u64,
+    },
+    FileProbeAck {
+        nonce: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilesMode {
+    Ask,
+    AutoAccept,
+}
+
+/// One file in an offer. Serialized as an array in this field order, which
+/// the manifest hash depends on: never reorder or add fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestEntry {
+    pub index: u32,
+    pub name: String,
+    pub size: u64,
+    pub mime: String,
+    pub modified_ms: u64,
+}
+
+/// The canonical manifest encoding: the entries in index order, structs as
+/// arrays (`rmp_serde::to_vec`). Its SHA-256 is `manifest_sha256`.
+pub fn manifest_bytes(entries: &[ManifestEntry]) -> Vec<u8> {
+    rmp_serde::to_vec(entries).expect("manifest entries always encode")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileDecisionOutcome {
+    Accepted,
+    Rejected(FileRejection),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileRejection {
+    NotPermitted,
+    Declined,
+    TimedOut,
+    TooLarge,
+    NoSpace,
+    Busy,
+    BadManifest,
+    CannotAsk,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayEntry {
+    pub index: u32,
+    pub state: ReplayState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplayState {
+    Committed { display_name: String },
+    ResumeAt { offset: u64 },
+    Start,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileOutcome {
+    Committed { display_name: String },
+    HashMismatch,
+    WriteFailed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileCancelReason {
+    /// A person cancelled it.
+    Cancelled,
+    /// 30 s without credit or data.
+    Stalled,
+    /// The source file changed since it was offered.
+    SourceChanged,
+    /// The source can no longer be read.
+    SourceUnavailable,
+    /// A chunk outside credit, out of order or for an unknown file.
+    ProtocolError,
+    /// The files grant was revoked.
+    Revoked,
+    NoSpace,
+    WriteFailed,
 }
 
 /// How much media state a phone wants.

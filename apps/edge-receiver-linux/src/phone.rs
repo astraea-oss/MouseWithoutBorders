@@ -215,6 +215,22 @@ fn classify_phone_frame(frame: &Frame) -> PhoneFrame {
             command,
         }) => PhoneFrame::MediaCommand(*request_id, *player_id, *command),
         Frame::Phone(
+            PhoneEvent::FilesInfo { .. }
+            | PhoneEvent::FileOfferStart { .. }
+            | PhoneEvent::FileOfferPage { .. }
+            | PhoneEvent::FileOfferEnd { .. }
+            | PhoneEvent::FileDecision { .. }
+            | PhoneEvent::FileReplayPage { .. }
+            | PhoneEvent::FileReplayEnd { .. }
+            | PhoneEvent::FileCredit { .. }
+            | PhoneEvent::FileChunk { .. }
+            | PhoneEvent::FileDone { .. }
+            | PhoneEvent::FileResult { .. }
+            | PhoneEvent::FileCancel { .. }
+            | PhoneEvent::FileProbe { .. }
+            | PhoneEvent::FileProbeAck { .. },
+        ) => PhoneFrame::NotAllowed("File"),
+        Frame::Phone(
             PhoneEvent::MediaSnapshot { .. }
             | PhoneEvent::MediaState { .. }
             | PhoneEvent::MediaArtwork { .. }
