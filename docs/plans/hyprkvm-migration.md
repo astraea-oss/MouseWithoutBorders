@@ -140,6 +140,23 @@ There is no on-disk directory migration. Repository renaming and removal of old
 entry points are separate future work. The new UI discovers paths from the
 backend; it must not create another identity in Tauri's default app-data folder.
 
+### Follow-up: rename the backend to hyprKvm (not yet planned)
+
+Pencilled in, not scheduled and not part of M0–M6. After cutover, give the
+daemon/backend hyprKvm branding too: backend executables, the systemd service,
+config/state paths, environment variables, the control socket, audio sink
+names and possibly the `edge-*` crates and repository. Needs its own plan
+covering at least:
+
+- An install/upgrade path that moves or links existing config, state, identity
+  and pins (installed and portable layouts) without losing trust, plus rollback.
+- Keeping the old `EDGE_KVM_*` variables and the old service name working
+  during a transition, and migrating the installed service.
+- Coordinating HyprMobile's git-pinned `edge-*` dependencies if crates are
+  renamed; wire compatibility with peers on older versions.
+- Updating integrations that use the socket path or sink names (Quickshell,
+  notification bridge, scripts).
+
 ## Milestones and exit checks
 
 All tasks below are pending. Each milestone produces a short evidence record

@@ -1,8 +1,9 @@
 # File transfer between paired devices
 
-Status: M1's edge-kvm half implemented 2026-12-05 (see
-[Implementation notes](#implementation-notes)); HyprMobile's half, the M0
-measurements and the M1 gate are pending. Branch: `feature/media-remote-and-file-transfer`.
+Status: M1 implemented on both sides 2026-12-05 (see
+[Implementation notes](#implementation-notes) and the
+[test record](../testing/file-transfer-m1.md)); the M0 measurements and the
+M1 gate need the CMF phone, and M2–M6 are not started. Branch: `feature/media-remote-and-file-transfer`.
 Related: [live grants](live-grants.md) (prerequisite),
 [media remote](media-remote.md).
 
@@ -616,11 +617,14 @@ Each HyprMobile milestone names the edge-kvm commit it requires.
   - `file-transfer-v1`;
   - Linux storage and the minimal tray and CLI send;
   - the README clarification.
-- [ ] **HyprMobile**, at the M1 commit with the coordinated bump:
+- [x] **HyprMobile**, at the M1 commit with the coordinated bump (built on
+  HyprMobile `feature/media-remote`; the rev bump waits for edge-kvm `main`;
+  received files are staged and imported into MediaStore, see the record):
   - the same scheduler and writer task in hypr-core;
   - a minimal sender (document picker) and MediaStore receiver;
   - temporary Diagnostics-page buttons. There is no final UI yet.
-- [ ] **Tests:**
+- [x] **Tests** ([record](../testing/file-transfer-m1.md)), except the
+  probe-staleness and full-duplex runs on a device:
   - largest encodings;
   - paging and manifest-hash mismatches;
   - over-credit, out-of-order and zero-length files;
@@ -754,3 +758,10 @@ M1, edge-kvm half (2026-12-05):
   is answered with `transfer-accept` / `transfer-decline`.
 - **Not yet measured:** `TCP_NOTSENT_LOWAT` is not set yet; it belongs with
   the M1 gate measurements on the real phone.
+- **Phone receiving (M1).** The engine publishes into app-private staging;
+  Kotlin then imports each file into MediaStore as an `IS_PENDING` entry,
+  publishes it and deletes the staged copy (the plan's custom-folder pattern).
+  A crash after the MediaStore commit but before the delete would import the
+  file again at the next start; writing straight into pending MediaStore
+  entries (the plan's design) is M4. The phone auto-accepts from its own
+  paired computer until M2's offer notification.
