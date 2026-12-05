@@ -89,6 +89,7 @@ mod acceptor;
 mod clipboard_hub;
 mod control;
 mod control_link;
+mod media_art_fetch;
 mod media_cli;
 mod media_hub;
 mod media_mpris;
@@ -3452,7 +3453,18 @@ async fn start_phone_sessions(
     );
     phones.set_notification_hub(notifications.hub.clone());
     // The watcher itself starts when a phone first subscribes.
-    phones.set_media_hub(media_hub::MediaHub::new());
+    let art_fetcher = if config.media.fetch_remote_artwork {
+        match media_art_fetch::ArtFetcher::new() {
+            Ok(fetcher) => Some(fetcher),
+            Err(error) => {
+                tracing::warn!(%error, "network artwork unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    phones.set_media_hub(media_hub::MediaHub::new(art_fetcher));
     if notifications.hub.is_some()
         && let Some(shell) = notification_setup::detect_shell()
         && std::fs::read_to_string(&shell)

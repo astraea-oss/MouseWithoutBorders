@@ -41,6 +41,7 @@ tracing.workspace = true
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 gstreamer = "0.25.4"
 gstreamer-app = "0.25.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 
 [dev-dependencies]
 tempfile.workspace = true

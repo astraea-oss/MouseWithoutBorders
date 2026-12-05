@@ -1,8 +1,8 @@
 # Media remote: now playing across devices
 
-Status: M1 (backend) implemented 2026-12-05 on this branch; see
-[Implementation notes](#implementation-notes). M0's Android half and M2–M4
-are not. Branch: `feature/media-remote-and-file-transfer`.
+Status: M1 (backend) and M3 (network artwork) implemented 2026-12-05 on this
+branch; see [Implementation notes](#implementation-notes). M0's Android
+half, M2 and M4 are not. Branch: `feature/media-remote-and-file-transfer`.
 Related: [live grants](live-grants.md) (prerequisite),
 [file transfer](file-transfer.md).
 
@@ -337,8 +337,13 @@ HyprMobile milestones name the edge-kvm commit they require.
 
 **M3 — network artwork (opt-in).**
 
-- [ ] The fetcher with the destination checks above, plus tests against a local
-  redirect-to-loopback server.
+- [x] The fetcher with the destination checks above, plus tests against a local
+  redirect-to-loopback server (`media_art_fetch.rs`). Names resolve through a
+  resolver that hands the connector only public addresses, so the check
+  covers the address actually connected to, after redirects too. URLs that
+  name an address directly are checked before the request and on each
+  redirect. Also refused: shared (CGNAT), documentation, reserved,
+  IPv4-mapped and NAT64 forms of private addresses. Proxies are disabled.
 
 **M4 — phone media on the computer.**
 

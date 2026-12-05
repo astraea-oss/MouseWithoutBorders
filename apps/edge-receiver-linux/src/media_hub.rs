@@ -14,7 +14,10 @@ use std::{
 use edge_media::artwork::{self, ArtCache, Thumbnail};
 use tokio::sync::{Notify, watch};
 
-use crate::media_mpris::{self, Mode, MprisHandle, PlayerId};
+use crate::{
+    media_art_fetch::ArtFetcher,
+    media_mpris::{self, Mode, MprisHandle, PlayerId},
+};
 
 /// A failed bus connection is retried after this long.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
@@ -60,23 +63,30 @@ struct Inner {
     art: Mutex<ArtCache<ArtKey>>,
     /// Waiting to be made, oldest first; at most one per player.
     pending: Mutex<VecDeque<ArtKey>>,
+    /// Being fetched or decoded now.
+    in_flight: Mutex<HashSet<String>>,
+    /// Decodes run one at a time.
+    decoding: tokio::sync::Mutex<()>,
+    /// Set when `[media] fetch_remote_artwork` is on.
+    fetcher: Option<ArtFetcher>,
     wake: Arc<Notify>,
     ready: watch::Sender<u64>,
 }
 
 impl MediaHub {
-    /// Watches the session bus once a phone first subscribes.
-    pub fn new() -> Self {
-        Self::build(Source::SessionBus, None)
+    /// Watches the session bus once a phone first subscribes. `fetcher`
+    /// enables network artwork.
+    pub fn new(fetcher: Option<ArtFetcher>) -> Self {
+        Self::build(Source::SessionBus, None, fetcher)
     }
 
     /// Uses this watcher (or none, as if no bus were available).
     #[cfg(test)]
     pub fn with_watcher(watcher: Option<MprisHandle>) -> Self {
-        Self::build(Source::Fixed, watcher)
+        Self::build(Source::Fixed, watcher, None)
     }
 
-    fn build(source: Source, watcher: Option<MprisHandle>) -> Self {
+    fn build(source: Source, watcher: Option<MprisHandle>, fetcher: Option<ArtFetcher>) -> Self {
         let (ready, _) = watch::channel(0);
         let hub = Self {
             inner: Arc::new(Inner {
@@ -87,6 +97,9 @@ impl MediaHub {
                 epochs: AtomicU64::new(1),
                 art: Mutex::new(ArtCache::new(ART_CACHE_ENTRIES, ART_CACHE_BYTES)),
                 pending: Mutex::default(),
+                in_flight: Mutex::default(),
+                decoding: tokio::sync::Mutex::new(()),
+                fetcher,
                 wake: Arc::new(Notify::new()),
                 ready,
             }),
@@ -157,12 +170,23 @@ impl MediaHub {
         if let Some(cached) = self.inner.art.lock().expect("art cache").get(&key) {
             return cached.map_or(Art::None, Art::Ready);
         }
-        if !matches!(
-            edge_media::ArtSource::classify(&key.url),
-            edge_media::ArtSource::File(_) | edge_media::ArtSource::Data
-        ) {
-            // Network art is opt-in and not fetched yet (media plan M3).
+        let fetchable = match edge_media::ArtSource::classify(&key.url) {
+            edge_media::ArtSource::File(_) | edge_media::ArtSource::Data => true,
+            // Network art is opt-in.
+            edge_media::ArtSource::Https => self.inner.fetcher.is_some(),
+            _ => false,
+        };
+        if !fetchable {
             return Art::None;
+        }
+        if self
+            .inner
+            .in_flight
+            .lock()
+            .expect("art in flight")
+            .contains(&in_flight_key(&key))
+        {
+            return Art::Pending;
         }
         let mut pending = self.inner.pending.lock().expect("art queue");
         if !pending.contains(&key) {
@@ -205,7 +229,12 @@ impl Drop for ForegroundGuard {
     }
 }
 
-/// Makes queued thumbnails one at a time, off the async runtime. Stops when
+fn in_flight_key(key: &ArtKey) -> String {
+    format!("{}\0{}\0{}", key.player, key.track_token, key.url)
+}
+
+/// Makes queued thumbnails: local art one at a time, network art up to the
+/// fetcher's limit at once, with every decode still one at a time. Stops when
 /// the hub is dropped.
 async fn make_thumbnails(inner: std::sync::Weak<Inner>, wake: Arc<Notify>) {
     loop {
@@ -221,23 +250,66 @@ async fn make_thumbnails(inner: std::sync::Weak<Inner>, wake: Arc<Notify>) {
         if hub.art.lock().expect("art cache").get(&key).is_some() {
             continue;
         }
-        let url = key.url.clone();
-        let made = tokio::task::spawn_blocking(move || {
-            artwork::load(&url).and_then(|bytes| artwork::thumbnail(&bytes))
-        })
-        .await;
-        let thumbnail = match made {
-            Ok(Ok(thumbnail)) => Some(Arc::new(thumbnail)),
-            Ok(Err(error)) => {
-                tracing::debug!(%error, "no artwork for this track");
-                None
-            }
-            Err(error) => {
-                tracing::warn!(%error, "artwork task failed");
-                None
-            }
-        };
-        hub.art.lock().expect("art cache").insert(key, thumbnail);
-        hub.ready.send_modify(|count| *count += 1);
+        hub.in_flight
+            .lock()
+            .expect("art in flight")
+            .insert(in_flight_key(&key));
+        let remote = matches!(
+            edge_media::ArtSource::classify(&key.url),
+            edge_media::ArtSource::Https
+        );
+        if remote {
+            tokio::spawn(make_one(hub, key));
+        } else {
+            make_one(hub, key).await;
+        }
     }
+}
+
+async fn make_one(hub: Arc<Inner>, key: ArtKey) {
+    let url = key.url.clone();
+    let bytes = match &hub.fetcher {
+        Some(fetcher)
+            if matches!(
+                edge_media::ArtSource::classify(&url),
+                edge_media::ArtSource::Https
+            ) =>
+        {
+            fetcher
+                .fetch(&url)
+                .await
+                .map_err(|error| format!("{error:#}"))
+        }
+        _ => Ok(Vec::new()),
+    };
+    let made = match bytes {
+        Err(error) => Err(error),
+        Ok(fetched) => {
+            let _decoding = hub.decoding.lock().await;
+            tokio::task::spawn_blocking(move || {
+                let bytes = if fetched.is_empty() {
+                    artwork::load(&url)?
+                } else {
+                    fetched
+                };
+                artwork::thumbnail(&bytes)
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|made| made.map_err(|error| error.to_string()))
+        }
+    };
+    let thumbnail = match made {
+        Ok(thumbnail) => Some(Arc::new(thumbnail)),
+        Err(error) => {
+            tracing::debug!(%error, "no artwork for this track");
+            None
+        }
+    };
+    hub.in_flight
+        .lock()
+        .expect("art in flight")
+        .remove(&in_flight_key(&key));
+    hub.art.lock().expect("art cache").insert(key, thumbnail);
+    hub.ready.send_modify(|count| *count += 1);
 }

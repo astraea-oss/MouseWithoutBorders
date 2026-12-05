@@ -85,6 +85,24 @@ pub struct AppConfig {
     pub phone: PhoneConfig,
     #[serde(default, skip_serializing_if = "NotificationConfig::is_default")]
     pub notifications: NotificationConfig,
+    #[serde(default, skip_serializing_if = "MediaConfig::is_default")]
+    pub media: MediaConfig,
+}
+
+/// The phone media remote.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaConfig {
+    /// Fetch `https` artwork that players name by URL (streaming services,
+    /// browsers). Off by default: it makes this computer contact the image's
+    /// server. Only public addresses are fetched.
+    pub fetch_remote_artwork: bool,
+}
+
+impl MediaConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Explicit membership in a single-coordinator notification set.
@@ -332,6 +350,8 @@ struct ConfigFile {
     phone: PhoneConfig,
     #[serde(default)]
     notifications: NotificationConfig,
+    #[serde(default)]
+    media: MediaConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -472,6 +492,7 @@ impl ConfigFile {
             audio,
             phone: self.phone,
             notifications: self.notifications,
+            media: self.media,
         }
     }
 }
@@ -509,6 +530,7 @@ impl AppConfig {
             },
             phone: PhoneConfig::default(),
             notifications: NotificationConfig::default(),
+            media: MediaConfig::default(),
         }
     }
 
@@ -532,6 +554,7 @@ impl AppConfig {
             audio: AudioConfig::default(),
             phone: PhoneConfig::default(),
             notifications: NotificationConfig::default(),
+            media: MediaConfig::default(),
         }
     }
 
