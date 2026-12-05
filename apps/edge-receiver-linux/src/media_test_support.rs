@@ -46,6 +46,10 @@ impl PrivateBus {
         })
     }
 
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
     pub async fn connect(&self) -> Connection {
         Builder::address(self.address.as_str())
             .unwrap()

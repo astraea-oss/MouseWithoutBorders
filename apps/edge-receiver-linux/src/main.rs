@@ -105,6 +105,7 @@ mod phone_audio;
 mod phone_files;
 mod phone_media;
 mod phone_pairing;
+mod phone_players;
 #[cfg(target_os = "linux")]
 mod phone_projection;
 mod phone_remote_video;

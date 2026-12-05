@@ -71,6 +71,13 @@ pub const PHONE_GRANTS_EXTENSION: &str = "phone-grants-v1";
 /// Both peers: the phone sees and controls the computer's media players
 /// (`Media*` [`PhoneEvent`]s). Needs the phone's `media` grant.
 pub const MEDIA_REMOTE_EXTENSION: &str = "media-remote-v1";
+/// Both peers: the computer sees and controls the phone's media players. The
+/// same `Media*` messages flow the other way: the receiver sends
+/// `MediaSubscribe`, `MediaCommand` and `MediaArtworkRequest`; the phone
+/// sends `MediaSnapshot`, `MediaState`, `MediaArtwork` and
+/// `MediaCommandResult`. The direction says which feature a message belongs
+/// to. Needs the phone's `media` grant, and the phone's own opt-in.
+pub const MEDIA_REMOTE_REVERSE_EXTENSION: &str = "media-remote-reverse-v1";
 /// Both peers: files move over this session (`File*` [`PhoneEvent`]s).
 /// Needs the phone's `files` grant.
 pub const FILE_TRANSFER_EXTENSION: &str = "file-transfer-v1";

@@ -17,6 +17,7 @@ use tokio::sync::{Notify, watch};
 use crate::{
     media_art_fetch::ArtFetcher,
     media_mpris::{self, Mode, MprisHandle, PlayerId},
+    phone_players::Publishing,
 };
 
 /// A failed bus connection is retried after this long.
@@ -69,6 +70,8 @@ struct Inner {
     decoding: tokio::sync::Mutex<()>,
     /// Set when `[media] fetch_remote_artwork` is on.
     fetcher: Option<ArtFetcher>,
+    /// Where phones' own players are published (`None`: nowhere).
+    publishing: Option<Publishing>,
     wake: Arc<Notify>,
     ready: watch::Sender<u64>,
 }
@@ -77,16 +80,27 @@ impl MediaHub {
     /// Watches the session bus once a phone first subscribes. `fetcher`
     /// enables network artwork.
     pub fn new(fetcher: Option<ArtFetcher>) -> Self {
-        Self::build(Source::SessionBus, None, fetcher)
+        Self::build(Source::SessionBus, None, fetcher, Publishing::session())
     }
 
     /// Uses this watcher (or none, as if no bus were available).
     #[cfg(test)]
     pub fn with_watcher(watcher: Option<MprisHandle>) -> Self {
-        Self::build(Source::Fixed, watcher, None)
+        Self::build(Source::Fixed, watcher, None, None)
     }
 
-    fn build(source: Source, watcher: Option<MprisHandle>, fetcher: Option<ArtFetcher>) -> Self {
+    /// Like [`Self::with_watcher`], publishing phones' players here.
+    #[cfg(test)]
+    pub fn with_publishing(watcher: Option<MprisHandle>, publishing: Publishing) -> Self {
+        Self::build(Source::Fixed, watcher, None, Some(publishing))
+    }
+
+    fn build(
+        source: Source,
+        watcher: Option<MprisHandle>,
+        fetcher: Option<ArtFetcher>,
+        publishing: Option<Publishing>,
+    ) -> Self {
         let (ready, _) = watch::channel(0);
         let hub = Self {
             inner: Arc::new(Inner {
@@ -100,6 +114,7 @@ impl MediaHub {
                 in_flight: Mutex::default(),
                 decoding: tokio::sync::Mutex::new(()),
                 fetcher,
+                publishing,
                 wake: Arc::new(Notify::new()),
                 ready,
             }),
@@ -125,6 +140,11 @@ impl MediaHub {
             }
         }
         slot.0.clone()
+    }
+
+    /// Where a phone's own players go, if anywhere.
+    pub fn publishing(&self) -> Option<Publishing> {
+        self.inner.publishing.clone()
     }
 
     /// A fresh epoch, unique within this run of the receiver.

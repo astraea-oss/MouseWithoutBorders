@@ -43,3 +43,48 @@ Date: 2026-12-05. Plan: [media remote](../plans/media-remote.md).
 - Coexistence with `PhonePlayer` audio streaming.
 - Artwork on the device: the test tones have none. Thumbnails are covered by
   the receiver's tests.
+
+## M4: the phone's media on the computer
+
+Date: 2026-12-05, same emulator (API 36).
+
+### Setup
+
+- HyprMobile `feature/media-remote` with M4, debug x86_64 APK.
+- The isolated receiver from above, but on a **private** `dbus-daemon`
+  (`DBUS_SESSION_BUS_ADDRESS` set to it), so the phone's players never
+  reached the desktop's own shell. Checked with `busctl --address=…`.
+- A minimal silent test app (`test.fakeplayer`, built from one Java file):
+  a framework `MediaSession` with a fake track, cover art and play, pause,
+  next, previous and seek; it logs every command and plays no audio. The
+  emulator image's Music app has only a preview screen without a session.
+
+### Results
+
+| Check | Result |
+| --- | --- |
+| Media page shows **This phone on MediaTest**, off by default | Pass |
+| Turned on: the computer subscribes; "Nothing playing here." | Pass |
+| Test player starts: `org.mpris.MediaPlayer2.hyprkvm.phone_1` appears | Pass |
+| `Identity` "Fake Player on Android SDK built for x86_64"; title, artist, album, length, track id | Pass |
+| `mpris:artUrl` names a re-encoded JPEG under the runtime directory | Pass |
+| `Position` advances between reads (38.5 s, then 40.5 s) | Pass |
+| `PlayPause` → phone logs `pause`; status Paused | Pass |
+| `Next` → `next`; new title, new track id, new artwork file | Pass |
+| `SetPosition` with the old track id: ignored (no command) | Pass |
+| `SetPosition` with the current track id → `seek 90000`; `Position` 90 s | Pass |
+| `Play` → `play`; status Playing | Pass |
+| `phone-grant … media off`: player gone, artwork directory deleted | Pass |
+| `phone-grant … media on`: player back without reconnecting | Pass |
+| Notification access withdrawn: player gone; page shows "Needs notification access" and **Allow notification access** | Pass |
+| Access granted again: player back | Pass |
+| Sharing switched off on the page: player gone; on again: back | Pass |
+
+### Not covered
+
+- Real players on the CMF Phone 2 Pro (Spotify, YouTube Music, podcast
+  apps, Chrome), whose sessions have their own quirks.
+- `playerctl` and a desktop shell's media widget (`playerctl` isn't
+  installed here; the calls above are the same D-Bus methods it uses).
+- Remote volume: the test session uses local playback, whose volume is the
+  emulator's music stream.

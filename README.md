@@ -185,7 +185,11 @@ Interrupted transfers resume without duplicating files.
 
 With the `media` grant, the phone shows and controls what's playing here
 (MPRIS), including on its lock screen. `[media] fetch_remote_artwork = true`
-also fetches `https` album art (public addresses only).
+also fetches `https` album art (public addresses only). The other way round,
+when the phone turns on **This phone on …** in its Media page (and has
+notification access), its players appear here as MPRIS players named
+`hyprkvm.phone_<n>`, so `playerctl`, your shell's media widget and the media
+keys control them.
 
 Grants are per phone and can change while it's connected:
 `edge-receiver-linux phone-grants <phone>` and

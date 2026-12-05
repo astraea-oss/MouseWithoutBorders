@@ -1,9 +1,9 @@
 # Media remote: now playing across devices
 
-Status: M1 (backend), M2 (HyprMobile, pending the rev bump) and M3 (network
-artwork) implemented 2026-12-05; see
-[Implementation notes](#implementation-notes). M0 still needs the real phone
-and an API 29–32 emulator; M4 is not started. Branch: `feature/media-remote-and-file-transfer`.
+Status: M1 (backend), M2 (HyprMobile, pending the rev bump), M3 (network
+artwork) and M4 (the phone's media on the computer) implemented 2026-12-05;
+see [Implementation notes](#implementation-notes). M0 still needs the real
+phone and an API 29–32 emulator, and M4 a real phone with real players. Branch: `feature/media-remote-and-file-transfer`.
 Related: [live grants](live-grants.md) (prerequisite),
 [file transfer](file-transfer.md).
 
@@ -356,16 +356,19 @@ HyprMobile milestones name the edge-kvm commit they require.
 
 **M4 — phone media on the computer.**
 
-- [ ] Notification access: check that listener access is actually granted, not
+- [x] Notification access: check that listener access is actually granted, not
   merely declared. Handle `SecurityException` and revocation, and show "grant
   notification access" on the phone when it is missing.
-- [ ] Read `MediaSessionManager.getActiveSessions` through the listener
+- [x] Read `MediaSessionManager.getActiveSessions` through the listener
   component, excluding HyprMobile's own session.
-- [ ] Linux publishes each phone player as
+- [x] Linux publishes each phone player as
   `org.mpris.MediaPlayer2.hyprkvm.phone_<n>`, so Quickshell, `playerctl` and the
   keyboard media keys work. The M1 source ignores these names.
-- [ ] Reuse the same messages with directions swapped, under
+- [x] Reuse the same messages with directions swapped, under
   `media-remote-reverse-v1`.
+- [ ] On the CMF phone, with real players (Spotify, YouTube Music, a podcast
+  app, Chrome): metadata, artwork, controls, and media keys on the computer.
+  Emulator run: [record](../testing/media-android-emulator.md#m4-the-phones-media-on-the-computer).
 
 ## Acceptance (Linux computer, CMF phone)
 
@@ -433,3 +436,41 @@ M1 as built (2026-12-05):
   `GrantsChanged` only after that, so nothing media-related follows it. A
   subscription made while not granted is remembered, and starts when the
   grant arrives.
+
+M4 as built (2026-12-05):
+
+- **Direction decides the feature.** `media-remote-reverse-v1` reuses the
+  `Media*` messages unchanged. The computer sends `MediaSubscribe`,
+  `MediaCommand` and `MediaArtworkRequest`; the phone sends `MediaSnapshot`,
+  `MediaState`, `MediaArtwork` and `MediaCommandResult`. Each message has one
+  sender per direction, so no field says which way it belongs.
+- **Two consents.** The computer subscribes (`Background`) only while the
+  phone has the `media` grant, and unpublishes everything before it
+  acknowledges a revocation. The phone shares only while the user turns on
+  **This phone on …** (off by default, saved as `media-share-enabled`) and
+  notification access is granted. Turning sharing off sends an empty
+  snapshot.
+- **Phone side.** `PhoneMediaSource.kt` follows the active sessions through
+  the listener component and reports plain fields over JNI to a
+  `LocalMediaStore` (`hypr-core/src/local_media.rs`); artwork is scaled to
+  512 px and encoded as JPEG of at most 96 KiB in Kotlin and hashed in Rust.
+  The per-connection `Publisher` assigns player ids and track tokens (a new
+  token when title, artist, album or length change), sends a state on any
+  change other than progress, and a position only when it drifts more than
+  1 s from the computer's extrapolation. Commands are checked in Rust
+  (permission, 20 per second, unknown player, capability, stale seek token)
+  before Kotlin carries them out. Shuffle and repeat aren't offered: the
+  framework `MediaController` has no API for them.
+- **Computer side.** `phone_players.rs` serves `org.mpris.MediaPlayer2` and
+  `…Player` on one bus connection per player. `Position` is extrapolated on
+  read; `Seeked` is emitted when a reported position jumps more than 1 s on
+  the same track. `PlayPause` becomes an explicit Play or Pause, `Stop` is
+  Pause, `Seek` past the end is Next, and `SetPosition` for another track id
+  is ignored, as MPRIS says. Volume, shuffle and loop setters send commands;
+  the property changes only when the phone reports it.
+- **Artwork.** Chunks are checked against the hash and re-encoded through
+  `edge_media::artwork::thumbnail`, so desktop image decoders never see the
+  phone's bytes, then written (0600) to
+  `$XDG_RUNTIME_DIR/edge-kvm/phone-media/<pid>-<n>/` (0700) and named in
+  `mpris:artUrl`. The directory is deleted with the session; the first
+  session after a restart clears older ones.

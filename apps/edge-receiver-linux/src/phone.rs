@@ -34,9 +34,9 @@ use edge_crypto::{
 use edge_protocol::{
     AudioDirection, CLIPBOARD_IMAGE_EXTENSION, ClipboardCancelReason, ClipboardEvent,
     FILE_TRANSFER_EXTENSION, FileDecisionOutcome, FileRejection, Frame, HYPR_PHONE_EXTENSION,
-    Heartbeat, Hello, MEDIA_REMOTE_EXTENSION, MediaCommandKind, MediaSubscription,
-    NOTIFICATIONS_EXTENSION, PHONE_AUDIO_INVITE_EXTENSION, PHONE_GRANTS_EXTENSION,
-    PHONE_WINDOW_FOCUS_EXTENSION, PHONE_WINDOW_GESTURES_EXTENSION,
+    Heartbeat, Hello, MEDIA_REMOTE_EXTENSION, MEDIA_REMOTE_REVERSE_EXTENSION, MediaCommandKind,
+    MediaSubscription, NOTIFICATIONS_EXTENSION, PHONE_AUDIO_INVITE_EXTENSION,
+    PHONE_GRANTS_EXTENSION, PHONE_WINDOW_FOCUS_EXTENSION, PHONE_WINDOW_GESTURES_EXTENSION,
     PHONE_WINDOW_NAVIGATION_EXTENSION, PHONE_WINDOW_TYPING_EXTENSION, PHONE_WINDOW_VIDEO_EXTENSION,
     PHONE_WINDOW_VIDEO_MODES_EXTENSION, PHONE_WINDOW_VIEW_CHUNKS_EXTENSION,
     PHONE_WINDOW_VIEW_EXTENSION, PROTOCOL_VERSION, PhoneEvent, RemoteAction, RemoteError,
@@ -62,6 +62,7 @@ use crate::{
     phone_files::{FilesAction, PhoneFiles},
     phone_media::{self, PhoneMedia},
     phone_pairing::{PAIRING_WINDOW, PairingRefusal, PairingWindow, lan_addresses, pairing_uri},
+    phone_players::{self, PhonePlayers, Publishing},
     recv_clipboard_change, reject_pairing,
     tray::ReceiverTrayHandle,
 };
@@ -160,6 +161,8 @@ enum PhoneFrame {
     MediaSubscribe(MediaSubscription),
     MediaArtworkRequest([u8; 32]),
     MediaCommand(u64, u64, MediaCommandKind),
+    /// The phone's own players (`media-remote-reverse-v1`).
+    PhoneMedia(Box<PhoneEvent>),
     /// File transfer, either direction.
     File(Box<PhoneEvent>),
     NotAllowed(&'static str),
@@ -240,11 +243,11 @@ fn classify_phone_frame(frame: &Frame) -> PhoneFrame {
             _ => unreachable!("matched a phone frame"),
         })),
         Frame::Phone(
-            PhoneEvent::MediaSnapshot { .. }
+            event @ (PhoneEvent::MediaSnapshot { .. }
             | PhoneEvent::MediaState { .. }
             | PhoneEvent::MediaArtwork { .. }
-            | PhoneEvent::MediaCommandResult { .. },
-        ) => PhoneFrame::NotAllowed("MediaOutput"),
+            | PhoneEvent::MediaCommandResult { .. }),
+        ) => PhoneFrame::PhoneMedia(Box::new(event.clone())),
         Frame::Phone(
             PhoneEvent::RemoteViewFrame(_)
             | PhoneEvent::RemoteViewFrameChunk { .. }
@@ -274,10 +277,17 @@ impl LocalHello {
     /// when this receiver does.
     #[cfg(test)]
     fn frame(&self, notifications: bool, images: bool, media: bool) -> Frame {
-        self.frame_with(notifications, images, media, false)
+        self.frame_with(notifications, images, media, false, false)
     }
 
-    fn frame_with(&self, notifications: bool, images: bool, media: bool, files: bool) -> Frame {
+    fn frame_with(
+        &self,
+        notifications: bool,
+        images: bool,
+        media: bool,
+        media_reverse: bool,
+        files: bool,
+    ) -> Frame {
         let mut extensions = vec![
             HYPR_PHONE_EXTENSION.to_string(),
             PHONE_WINDOW_FOCUS_EXTENSION.to_string(),
@@ -300,6 +310,9 @@ impl LocalHello {
         }
         if media {
             extensions.push(MEDIA_REMOTE_EXTENSION.to_string());
+        }
+        if media_reverse {
+            extensions.push(MEDIA_REMOTE_REVERSE_EXTENSION.to_string());
         }
         if files {
             extensions.push(FILE_TRANSFER_EXTENSION.to_string());
@@ -496,6 +509,9 @@ struct SessionContext {
     grant_generation: u64,
     /// Both sides do the media remote.
     media: Option<MediaHub>,
+    /// Both sides do the reverse media remote: where to publish the phone's
+    /// players.
+    media_reverse: Option<Publishing>,
     /// Both sides do file transfer.
     files: Option<FilesHub>,
     remote_owner: Arc<tokio::sync::Mutex<()>>,
@@ -742,6 +758,9 @@ impl PhoneSessions {
             self.desktop.is_some(),
             images,
             self.media_hub.is_some(),
+            self.media_hub
+                .as_ref()
+                .is_some_and(|hub| hub.publishing().is_some()),
             self.files_hub.is_some(),
         );
         let notifications = self.desktop.clone().map(|desktop| SessionNotifications {
@@ -777,6 +796,11 @@ impl PhoneSessions {
                 .media_hub
                 .clone()
                 .filter(|_| advertises(MEDIA_REMOTE_EXTENSION)),
+            media_reverse: self
+                .media_hub
+                .as_ref()
+                .and_then(MediaHub::publishing)
+                .filter(|_| advertises(MEDIA_REMOTE_REVERSE_EXTENSION)),
             files: self
                 .files_hub
                 .clone()
@@ -1590,6 +1614,16 @@ async fn run_phone_session(
     // can start it.
     let mut media_wanted = MediaSubscription::Off;
     let mut media: Option<PhoneMedia> = None;
+    // The phone's own players, published here while media is granted.
+    let mut phone_players: Option<PhonePlayers> = None;
+    if let Some(publishing) = &context.media_reverse
+        && phone.allows(GRANT_MEDIA)
+    {
+        phone_players = Some(PhonePlayers::new(&context.name, publishing.clone()));
+        writer
+            .control_tagged(phone_players::subscribe_frame(true), Some("media"))
+            .map_err(anyhow::Error::msg)?;
+    }
     let mut media_pace = time::interval(Duration::from_millis(2));
     media_pace.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     // File transfer, while negotiated and granted. An unfinished send goes
@@ -1666,6 +1700,9 @@ async fn run_phone_session(
                         if let Some(running) = media.take() {
                             running.stop().await;
                         }
+                        if let Some(running) = phone_players.take() {
+                            running.stop().await;
+                        }
                         writer.purge("media").await;
                     }
                     if files_revoked {
@@ -1698,6 +1735,15 @@ async fn run_phone_session(
                             }
                             Err(error) => tracing::warn!(%error, "file transfer unavailable"),
                         }
+                    }
+                    if media_granted
+                        && !reconnect
+                        && let Some(publishing) = &context.media_reverse
+                    {
+                        phone_players = Some(PhonePlayers::new(&context.name, publishing.clone()));
+                        writer
+                            .control_tagged(phone_players::subscribe_frame(true), Some("media"))
+                            .map_err(anyhow::Error::msg)?;
                     }
                     if media_granted
                         && !reconnect
@@ -1752,6 +1798,9 @@ async fn run_phone_session(
             }
             () = &mut dead => {
                 anyhow::bail!("phone silent for {:?}", timings.dead_after);
+            }
+            frame = phone_player_command(&mut phone_players) => {
+                writer.control_tagged(frame, Some("media")).map_err(anyhow::Error::msg)?;
             }
             frames = media_next(&mut media) => {
                 for frame in frames {
@@ -2052,6 +2101,17 @@ async fn run_phone_session(
                             send(&mut writer, &frame).await?;
                         }
                     }
+                    PhoneFrame::PhoneMedia(event) => {
+                        anyhow::ensure!(
+                            context.media_reverse.is_some(),
+                            "phone media was not negotiated"
+                        );
+                        // Frames already on their way when media was revoked
+                        // are dropped.
+                        if let Some(players) = &mut phone_players {
+                            players.apply(*event).await;
+                        }
+                    }
                     PhoneFrame::Unpair => {
                         context
                             .requests
@@ -2097,6 +2157,14 @@ fn send_files(writer: &PhoneWriter, frames: Vec<Frame>) -> Result<()> {
 async fn sleep_until_or_never(at: Option<std::time::Instant>) {
     match at {
         Some(at) => time::sleep_until(Instant::from_std(at)).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The next control for the phone's players; never, without them.
+async fn phone_player_command(players: &mut Option<PhonePlayers>) -> Frame {
+    match players {
+        Some(players) => players.next_command().await,
         None => std::future::pending().await,
     }
 }
@@ -2206,6 +2274,7 @@ pub(crate) async fn assert_history_failure_keeps_phone_connected(
             accepts_grants: false,
             grant_generation: 0,
             media: None,
+            media_reverse: None,
             files: None,
             remote_owner: Arc::default(),
             tray: None,
@@ -2457,6 +2526,7 @@ mod tests {
                 accepts_grants: false,
                 grant_generation: 0,
                 media: None,
+                media_reverse: None,
                 files: None,
                 remote_owner: Arc::default(),
                 tray: None,
@@ -3139,6 +3209,7 @@ mod tests {
         pins.save(&path).await.unwrap();
         let mut phones = sessions();
         let media_negotiated = media.is_some();
+        let reverse_negotiated = media.as_ref().is_some_and(|hub| hub.publishing().is_some());
         if let Some(hub) = media {
             phones.set_media_hub(hub);
         }
@@ -3168,6 +3239,9 @@ mod tests {
         }
         if media_negotiated {
             extensions.push(MEDIA_REMOTE_EXTENSION.to_string());
+        }
+        if reverse_negotiated {
+            extensions.push(MEDIA_REMOTE_REVERSE_EXTENSION.to_string());
         }
         if files_negotiated {
             extensions.push(FILE_TRANSFER_EXTENSION.to_string());
@@ -3629,6 +3703,161 @@ mod tests {
         image
             .save_with_format(path, image::ImageFormat::Png)
             .unwrap();
+    }
+
+    /// The phone's own players (`media-remote-reverse-v1`).
+    fn phone_player_state(
+        status: edge_protocol::MediaPlaybackStatus,
+    ) -> edge_protocol::MediaPlayerState {
+        edge_protocol::MediaPlayerState {
+            player_id: 1,
+            track_token: 1,
+            status,
+            title: "Episode 12".into(),
+            artists: vec!["A Podcast".into()],
+            album: String::new(),
+            length_us: Some(3_600_000_000),
+            position_us: 60_000_000,
+            rate_permille: 1000,
+            art_hash: None,
+            shuffle: None,
+            loop_mode: None,
+            volume_permille: None,
+            capabilities: edge_protocol::MediaCapabilities {
+                play: true,
+                pause: true,
+                seek: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    async fn published_phone_players(bus: &PrivateBus, count: usize) -> Vec<String> {
+        let connection = bus.connect().await;
+        let dbus = zbus::fdo::DBusProxy::new(&connection).await.unwrap();
+        let found = time::timeout(Duration::from_secs(5), async {
+            loop {
+                let names: Vec<String> = dbus
+                    .list_names()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|name| name.to_string())
+                    .filter(|name| name.starts_with("org.mpris.MediaPlayer2.hyprkvm.phone_"))
+                    .collect();
+                if names.len() == count {
+                    return names;
+                }
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        found.unwrap_or_else(|_| panic!("expected {count} published phone players"))
+    }
+
+    #[tokio::test]
+    async fn the_phones_own_players_are_published_while_media_is_granted() {
+        use crate::phone_players::{PublishBus, Publishing};
+        let bus = private_bus!();
+        let art = tempfile::tempdir().unwrap();
+        let hub = MediaHub::with_publishing(
+            None,
+            Publishing {
+                bus: PublishBus::Address(bus.address().to_string()),
+                art_root: art.path().to_path_buf(),
+            },
+        );
+        let mut harness = start_media_session(&["media"], true, Some(hub)).await;
+        let subscribed = |e: &PhoneEvent| matches!(e, PhoneEvent::MediaSubscribe { .. });
+        assert_eq!(
+            wait_event(&mut harness.phone, "a subscription", subscribed).await,
+            PhoneEvent::MediaSubscribe {
+                mode: MediaSubscription::Background
+            }
+        );
+        send_event(
+            &mut harness.phone,
+            PhoneEvent::MediaSnapshot {
+                epoch: 1,
+                players: vec![edge_protocol::MediaPlayer {
+                    player_id: 1,
+                    app_name: "Podcasts".into(),
+                }],
+                suggested: Some(1),
+            },
+        )
+        .await;
+        send_event(
+            &mut harness.phone,
+            PhoneEvent::MediaState {
+                epoch: 1,
+                state: phone_player_state(edge_protocol::MediaPlaybackStatus::Playing),
+            },
+        )
+        .await;
+        let names = published_phone_players(&bus, 1).await;
+
+        // A media key on the computer pauses the phone.
+        let client = bus.connect().await;
+        let player = zbus::Proxy::new(
+            &client,
+            names[0].clone(),
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2.Player",
+        )
+        .await
+        .unwrap();
+        let status = time::timeout(Duration::from_secs(5), async {
+            loop {
+                let status: String = player.get_property("PlaybackStatus").await.unwrap();
+                if status == "Playing" {
+                    return status;
+                }
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(status.is_ok(), "the state reaches the bus");
+        let _: () = player.call("PlayPause", &()).await.unwrap();
+        let command = wait_event(&mut harness.phone, "a command", |e| {
+            matches!(e, PhoneEvent::MediaCommand { .. })
+        })
+        .await;
+        assert!(matches!(
+            command,
+            PhoneEvent::MediaCommand {
+                player_id: 1,
+                command: MediaCommandKind::Pause,
+                ..
+            }
+        ));
+
+        // Revoked: unpublished. A state already on its way is dropped quietly.
+        assert_eq!(
+            harness.set("media", false, None).await,
+            GrantOutcome::Ok { warning: None }
+        );
+        published_phone_players(&bus, 0).await;
+        send_event(
+            &mut harness.phone,
+            PhoneEvent::MediaState {
+                epoch: 1,
+                state: phone_player_state(edge_protocol::MediaPlaybackStatus::Paused),
+            },
+        )
+        .await;
+
+        // Granted again (so the session survived): a fresh subscription.
+        assert_eq!(
+            harness.set("media", true, None).await,
+            GrantOutcome::Ok { warning: None }
+        );
+        assert_eq!(
+            wait_event(&mut harness.phone, "a new subscription", subscribed).await,
+            PhoneEvent::MediaSubscribe {
+                mode: MediaSubscription::Background
+            }
+        );
     }
 
     #[tokio::test]
