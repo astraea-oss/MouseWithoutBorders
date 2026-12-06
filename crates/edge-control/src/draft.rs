@@ -277,14 +277,14 @@ mod tests {
         let config = AppConfig::receiver_default();
         let mut draft = SettingsDraft::from_config(&config);
         assert!(
-            !draft.files_ask,
-            "phones are accepted without asking by default"
+            draft.files_ask,
+            "files from phones wait for an answer by default"
         );
         draft.files_download_dir = "~/Phone".into();
-        draft.files_ask = true;
+        draft.files_ask = false;
         let applied = draft.apply(&config, false).unwrap();
         assert_eq!(applied.files.download_dir, "~/Phone");
-        assert!(!applied.files.auto_accept_phones);
+        assert!(applied.files.auto_accept_phones);
         assert_eq!(SettingsDraft::from_config(&applied), draft);
 
         draft.files_download_dir = "Downloads/relative".into();

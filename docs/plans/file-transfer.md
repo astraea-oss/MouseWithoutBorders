@@ -535,7 +535,7 @@ input, or a dropped KVM session, costs too much to risk.
 enabled = true
 download_dir = "~/Downloads/hyprKvm"   # default: XDG Downloads/hyprKvm
 max_file_bytes = 4294967296
-auto_accept_phones = true               # per-phone override via grants UI later
+auto_accept_phones = false              # ask (hyprKvm's Files popup); changed 2026-12-06
 ```
 
 - **Location.** Received files go where the user points. Configuration and

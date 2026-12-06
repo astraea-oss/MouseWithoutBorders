@@ -107,6 +107,7 @@ pub struct FilesConfig {
     pub download_dir: String,
     pub max_file_bytes: u64,
     /// Accept files from phones that hold the files grant without asking.
+    /// Off by default: hyprKvm's Files popup (or `transfer-accept`) asks.
     pub auto_accept_phones: bool,
 }
 
@@ -116,7 +117,7 @@ impl Default for FilesConfig {
             enabled: true,
             download_dir: String::new(),
             max_file_bytes: 4 * 1024 * 1024 * 1024,
-            auto_accept_phones: true,
+            auto_accept_phones: false,
         }
     }
 }

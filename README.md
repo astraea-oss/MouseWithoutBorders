@@ -179,8 +179,9 @@ edge-receiver-linux transfer-cancel <id>
 
 The tray's phone menu has **Send files to …** (the desktop's file chooser)
 and **Open received files**. Received files go to `[files] download_dir`
-(default: your Downloads folder's `hyprKvm`), never overwriting anything; set
-`auto_accept_phones = false` to approve each offer with `transfer-accept`.
+(default: your Downloads folder's `hyprKvm`), never overwriting anything. Each
+offer waits for an answer in hyprKvm's Files popup (or `transfer-accept`); set
+`auto_accept_phones = true` to save them straight away.
 Interrupted transfers resume without duplicating files.
 
 With the `media` grant, the phone shows and controls what's playing here
