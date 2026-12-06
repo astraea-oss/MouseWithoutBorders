@@ -668,7 +668,7 @@ code{font-family:var(--mono);font-size:.85em}
   <span class="label">Decisions</span>
   <h2 class="big">What to choose, and my lean</h2>
   <div class="qs">
-    <div class="card"><h3>Pick: which mix?</h3><p>You liked A and C, so 01+ mixes them. The share sheet covers "one file from another app", so this page mostly sees batches from the Photo Picker, often mixed with a document or two.</p><p class="lean">Lean E. No extra taps, the per-kind counts suit mixed batches, and it stays compact at 100 files.</p></div>
+    <div class="card"><h3>Pick: which mix?</h3><p>You liked A and C, so 01+ mixes them. The share sheet covers "one file from another app", so this page mostly sees batches from the Photo Picker, often mixed with a document or two.</p><p class="lean"><b>Picked D, Grid.</b> Recent lives behind the header's history button. For a very large batch the grid could cap at a few rows with "+N more".</p></div>
     <div class="card"><h3>Send: honest or signature?</h3><p>The Ledger is the safest at 500 files. The Dial is the most "ours", but it needs a list beside it to stay readable.</p><p class="lean"><b>Picked A, Ledger.</b> Still open: borrow the Dial's ring for the home tile's progress?</p></div>
     <div class="card"><h3>Phone: how loud is an offer?</h3><p>The notification exists in every variant. The question is what the app adds when it's open. Android only lets calls and alarms launch full-screen from the background, so the Takeover shows while HyprMobile is open, and the notification opens it otherwise.</p><p class="lean"><b>Picked B, Takeover.</b></p></div>
     <div class="card"><h3>Computer: popup or corner?</h3><p>A popup steals focus mid-typing. A corner card doesn't, and it doubles as the auto-accept "arrived" toast.</p><p class="lean"><b>Picked A, Popup.</b> It opens floating without taking keyboard focus, so typing isn't interrupted. Until hyprKvm exists, C's notification stands in.</p></div>
@@ -797,13 +797,13 @@ function tick(r,sim){
 /* ---------- Picks ---------- */
 const GROUPS={pick:'Pick',send:'Send',askp:'Phone asks',askc:'Computer asks'};
 const NAMES={pick:{A:'Tray',B:'List',C:'Counter',D:'Grid',E:'Split',F:'Pile'},send:{A:'Ledger',B:'Dial',C:'Strip'},askp:{A:'Sheet',B:'Takeover',C:'Heads-up'},askc:{A:'Popup',B:'Corner card',C:'Notification'}};
-/* Round 1 answers from the chat: Send A, Phone asks B, Computer asks A. */
-let picks={send:'A',askp:'B',askc:'A'};try{const v=localStorage.getItem('ft-picks');if(v)picks=JSON.parse(v)||picks}catch{}
+/* Answers from the chat: Pick D, Send A, Phone asks B, Computer asks A. */
+let picks={pick:'D',send:'A',askp:'B',askc:'A'};try{const v=localStorage.getItem('ft-picks2');if(v)picks=JSON.parse(v)||picks}catch{}
 function drawPicks(){
   $$('[data-g]').forEach(el=>$('.pickbtn',el).classList.toggle('on',picks[el.dataset.g]===el.dataset.v));
   $('#picks').innerHTML=Object.entries(GROUPS).map(([g,n])=>`<div><dt>${n}</dt><dd class="${picks[g]?'':'none'}">${picks[g]||'–'}<small>${picks[g]?NAMES[g][picks[g]]:'not picked'}</small></dd></div>`).join('');
   $('#tally').innerHTML=`Picked <b>${Object.keys(picks).length}</b> / 4`;
-  try{localStorage.setItem('ft-picks',JSON.stringify(picks))}catch{}
+  try{localStorage.setItem('ft-picks2',JSON.stringify(picks))}catch{}
 }
 document.addEventListener('click',e=>{
   const b=e.target.closest('.pickbtn');if(!b)return;
