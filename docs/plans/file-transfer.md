@@ -676,6 +676,36 @@ and p95 input latency within 10 ms of idle.
 
 **M6 — hyprKvm UI.** After hyprKvm M1–M3.
 
+### Future: an in-app photo picker past 100
+
+Android's Photo Picker returns at most 100 items per pick
+(`MediaStore.getPickImagesMaxLimit()`); picking again adds to the selection,
+up to the protocol's 500 files per send. For sends of hundreds or thousands
+of photos (a month of photos at once), HyprMobile gets its own picker:
+
+- **Full library access.** `READ_MEDIA_IMAGES` and `READ_MEDIA_VIDEO` with
+  "Allow all" (`READ_MEDIA_VISUAL_USER_SELECTED` alone keeps today's
+  limits). The picker queries MediaStore directly, so:
+  - there's no per-pick cap;
+  - real file names come through (no `IMG_<date>` renaming);
+  - nothing depends on persisted URI grants, which Android caps at about
+    512 per app; a resume reopens each item by its MediaStore ID.
+- **The grid.** Albums and dates to browse, multi-select with drag, and a
+  virtualised grid: only the tiles on screen (plus a margin either side) are
+  rendered, with thumbnails loaded and dropped as you scroll, so thousands of
+  items cost no more than a screenful.
+- **Selection by ID.** The selection holds MediaStore IDs, not open
+  descriptors; each file is opened when its turn to send comes.
+- **Sends past 500.** Send splits the selection into consecutive transfers
+  within the protocol limit, shown as one progress view, so a cancel or a
+  changed file only redoes one part. Raising `max_batch_files` instead would
+  need both sides updated together.
+- **The computer's duplicate check** indexes the save folder once per
+  transfer rather than listing it per file.
+- The system Photo Picker stays as the fallback when full access isn't
+  granted. Play Store policy restricts full library access to apps built
+  around media, which doesn't matter while HyprMobile is sideloaded.
+
 ## Acceptance (Tera and CMF phone unless stated)
 
 - **Photos to the computer.** Ten photos chosen in the Photo Picker arrive in
