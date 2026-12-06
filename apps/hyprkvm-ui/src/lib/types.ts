@@ -52,6 +52,8 @@ export interface FileTransfer {
   state: string;
   files: string[];
   sizes: number[];
+  /** Incoming files that were already here, byte for byte, and not saved again. */
+  duplicates: number;
   done_bytes: number;
   total_bytes: number;
   /** Where an incoming transfer's files are saved. */

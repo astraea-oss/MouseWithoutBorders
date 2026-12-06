@@ -33,6 +33,10 @@ pub enum EntryRecord {
         committed_ms: u64,
         /// Recovery found it gone: published, then moved by the user.
         moved: bool,
+        /// Identical to a file that was already there, which was kept
+        /// instead (`display_name`); nothing new was saved.
+        #[serde(default)]
+        duplicate: bool,
     },
 }
 

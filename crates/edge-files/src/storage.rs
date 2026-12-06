@@ -38,6 +38,17 @@ pub trait Storage: Send {
     fn sync_download_dir(&mut self) -> io::Result<()>;
     /// The identity of `name` in the download directory, if it exists.
     fn published(&mut self, name: &str) -> io::Result<Option<FileId>>;
+    /// Visible regular files in the download directory of exactly `size`
+    /// bytes: candidates for a duplicate.
+    fn published_with_size(&mut self, size: u64) -> io::Result<Vec<String>> {
+        let _ = size;
+        Ok(Vec::new())
+    }
+    /// Reads a published file, never following a link.
+    fn read_published(&mut self, name: &str, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let _ = (name, offset, buf);
+        Err(io::ErrorKind::Unsupported.into())
+    }
 
     /// Replaces a transfer record atomically and durably: temp file, fsync,
     /// rename, fsync the directory.
@@ -298,6 +309,33 @@ mod mem {
         fn published(&mut self, name: &str) -> io::Result<Option<FileId>> {
             self.step()?;
             Ok(self.download.entries.get(name).map(u64::to_string))
+        }
+
+        fn published_with_size(&mut self, size: u64) -> io::Result<Vec<String>> {
+            self.step()?;
+            Ok(self
+                .download
+                .entries
+                .iter()
+                .filter(|(name, inode)| {
+                    !name.starts_with('.') && self.inodes[*inode].data.len() as u64 == size
+                })
+                .map(|(name, _)| name.clone())
+                .collect())
+        }
+
+        fn read_published(&mut self, name: &str, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.step()?;
+            let inode = self
+                .download
+                .entries
+                .get(name)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            let data = &self.inodes[inode].data;
+            let start = (offset as usize).min(data.len());
+            let n = buf.len().min(data.len() - start);
+            buf[..n].copy_from_slice(&data[start..start + n]);
+            Ok(n)
         }
 
         fn write_record(&mut self, name: &str, bytes: &[u8]) -> io::Result<()> {
@@ -574,6 +612,34 @@ mod real {
                 Err(error) if not_found(error) => Ok(None),
                 Err(error) => Err(error.into()),
             }
+        }
+
+        fn published_with_size(&mut self, size: u64) -> io::Result<Vec<String>> {
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(&self.download_path)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // symlink_metadata: a link is never a candidate.
+                if !name.starts_with('.')
+                    && let Ok(metadata) = entry.path().symlink_metadata()
+                    && metadata.is_file()
+                    && metadata.len() == size
+                {
+                    names.push(name);
+                }
+            }
+            Ok(names)
+        }
+
+        fn read_published(&mut self, name: &str, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            let (download, _) = self.dirs()?;
+            let fd = fsx::openat(
+                download,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            Ok(rustix::io::pread(&fd, buf, offset)?)
         }
 
         fn write_record(&mut self, name: &str, bytes: &[u8]) -> io::Result<()> {

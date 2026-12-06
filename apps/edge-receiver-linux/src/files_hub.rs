@@ -72,6 +72,8 @@ pub(crate) struct TransferView {
     pub files: Vec<String>,
     /// Each file's size, in order (files go in order).
     pub sizes: Vec<u64>,
+    /// Files that were already there, byte for byte, and not saved again.
+    pub duplicates: u32,
     pub done_bytes: u64,
     pub total_bytes: u64,
 }
@@ -173,6 +175,7 @@ impl FilesHub {
             state: "waiting for the phone".into(),
             files: names,
             sizes,
+            duplicates: 0,
             done_bytes: 0,
             total_bytes: total,
         });

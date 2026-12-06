@@ -47,6 +47,15 @@ export function perFile(t: FileTransfer): number[] {
   });
 }
 
+/** "Saved 12 · 83 already here" for a finished incoming transfer. */
+export function savedLine(t: FileTransfer): string {
+  const dupes = t.duplicates ?? 0;
+  const fresh = t.files.length - dupes;
+  if (!dupes) return `Saved ${headline(t.files)}`;
+  if (!fresh) return `All ${t.files.length} already here`;
+  return `Saved ${fresh} · ${dupes} already here`;
+}
+
 /** The reason in "failed: <why>", or the state itself. */
 export const why = (t: FileTransfer) => t.state.replace(/^failed: /, '');
 

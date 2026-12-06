@@ -33,9 +33,9 @@ use edge_crypto::{
 };
 use edge_protocol::{
     AudioDirection, CLIPBOARD_IMAGE_EXTENSION, ClipboardCancelReason, ClipboardEvent,
-    FILE_TRANSFER_EXTENSION, FileDecisionOutcome, FileRejection, Frame, HYPR_PHONE_EXTENSION,
-    Heartbeat, Hello, MEDIA_REMOTE_EXTENSION, MEDIA_REMOTE_REVERSE_EXTENSION, MediaCommandKind,
-    MediaSubscription, NOTIFICATIONS_EXTENSION, PHONE_AUDIO_INVITE_EXTENSION,
+    FILE_DUPLICATES_EXTENSION, FILE_TRANSFER_EXTENSION, FileDecisionOutcome, FileRejection, Frame,
+    HYPR_PHONE_EXTENSION, Heartbeat, Hello, MEDIA_REMOTE_EXTENSION, MEDIA_REMOTE_REVERSE_EXTENSION,
+    MediaCommandKind, MediaSubscription, NOTIFICATIONS_EXTENSION, PHONE_AUDIO_INVITE_EXTENSION,
     PHONE_GRANTS_EXTENSION, PHONE_WINDOW_FOCUS_EXTENSION, PHONE_WINDOW_GESTURES_EXTENSION,
     PHONE_WINDOW_NAVIGATION_EXTENSION, PHONE_WINDOW_TYPING_EXTENSION, PHONE_WINDOW_VIDEO_EXTENSION,
     PHONE_WINDOW_VIDEO_MODES_EXTENSION, PHONE_WINDOW_VIEW_CHUNKS_EXTENSION,
@@ -316,6 +316,7 @@ impl LocalHello {
         }
         if files {
             extensions.push(FILE_TRANSFER_EXTENSION.to_string());
+            extensions.push(FILE_DUPLICATES_EXTENSION.to_string());
         }
         Frame::Hello(Hello {
             protocol_version: PROTOCOL_VERSION,
@@ -531,6 +532,8 @@ struct SessionContext {
     media_reverse: Option<Publishing>,
     /// Both sides do file transfer.
     files: Option<FilesHub>,
+    /// The phone understands "already there" results.
+    files_duplicates: bool,
     remote_owner: Arc<tokio::sync::Mutex<()>>,
     tray: Option<ReceiverTrayHandle>,
 }
@@ -822,6 +825,7 @@ impl PhoneSessions {
                 .files_hub
                 .clone()
                 .filter(|_| advertises(FILE_TRANSFER_EXTENSION)),
+            files_duplicates: advertises(FILE_DUPLICATES_EXTENSION),
             remote_owner: self.remote_owner.clone(),
             tray: self.tray.clone(),
         };
@@ -1687,7 +1691,12 @@ async fn run_phone_session(
     if let Some(hub) = &context.files
         && phone.allows(GRANT_FILES)
     {
-        match PhoneFiles::start(hub.clone(), &context.fingerprint, &context.name) {
+        match PhoneFiles::start(
+            hub.clone(),
+            &context.fingerprint,
+            &context.name,
+            context.files_duplicates,
+        ) {
             Ok((started, out)) => {
                 files.0 = Some(started);
                 send_files(&writer, out.control)?;
@@ -1789,7 +1798,7 @@ async fn run_phone_session(
                         && !reconnect
                         && let Some(hub) = &context.files
                     {
-                        match PhoneFiles::start(hub.clone(), &context.fingerprint, &context.name) {
+                        match PhoneFiles::start(hub.clone(), &context.fingerprint, &context.name, context.files_duplicates) {
                             Ok((started, out)) => {
                                 files.0 = Some(started);
                                 send_files(&writer, out.control)?;
@@ -2370,6 +2379,7 @@ pub(crate) async fn assert_history_failure_keeps_phone_connected(
             media: None,
             media_reverse: None,
             files: None,
+            files_duplicates: false,
             remote_owner: Arc::default(),
             tray: None,
         };
@@ -2622,6 +2632,7 @@ mod tests {
                 media: None,
                 media_reverse: None,
                 files: None,
+                files_duplicates: false,
                 remote_owner: Arc::default(),
                 tray: None,
             };

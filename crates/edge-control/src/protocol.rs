@@ -162,6 +162,10 @@ pub struct FileTransfer {
     pub files: Vec<String>,
     #[serde(default)]
     pub sizes: Vec<u64>,
+    /// Incoming files that were already here, byte for byte, and kept
+    /// instead of saved again.
+    #[serde(default)]
+    pub duplicates: u32,
     pub done_bytes: u64,
     pub total_bytes: u64,
     /// Where an incoming transfer's files are saved.

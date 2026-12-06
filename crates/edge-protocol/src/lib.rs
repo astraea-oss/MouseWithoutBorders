@@ -81,6 +81,10 @@ pub const MEDIA_REMOTE_REVERSE_EXTENSION: &str = "media-remote-reverse-v1";
 /// Both peers: files move over this session (`File*` [`PhoneEvent`]s).
 /// Needs the phone's `files` grant.
 pub const FILE_TRANSFER_EXTENSION: &str = "file-transfer-v1";
+/// The sender understands [`FileOutcome::Duplicate`]: a file the receiver
+/// already had, byte for byte, so it kept that copy instead of a new one.
+/// Without it the receiver still skips the copy but reports `Committed`.
+pub const FILE_DUPLICATES_EXTENSION: &str = "file-transfer-duplicates-v1";
 /// File chunk payload.
 pub const FILE_CHUNK_BYTES: usize = 56 * 1024;
 /// Offer and replay pages are filled up to about this encoded size.
@@ -526,10 +530,17 @@ pub enum ReplayState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileOutcome {
-    Committed { display_name: String },
+    Committed {
+        display_name: String,
+    },
     HashMismatch,
     WriteFailed,
     Cancelled,
+    /// Already there as `display_name`; nothing new was saved. Only sent to a
+    /// peer that advertises [`FILE_DUPLICATES_EXTENSION`].
+    Duplicate {
+        display_name: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

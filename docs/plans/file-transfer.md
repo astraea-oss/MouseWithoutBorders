@@ -831,3 +831,22 @@ Computer side in hyprKvm (2026-12-06, ahead of M3/M6 at the user's request):
   2-minute countdown, then per-file progress and Open / Show in folder. It
   floats and doesn't take focus. The egui save-folder field from M3 is no
   longer needed.
+
+Duplicates (2026-12-06):
+
+- **Receiver keeps one copy.** Before publishing, the receiver looks for a
+  visible file of the same size in the download folder and compares SHA-256
+  (the incoming hash is already known). An identical file is kept instead:
+  the partial is deleted and the record says `Committed { duplicate: true }`
+  with the existing name, written before the partial goes. A same name with
+  different bytes is still numbered. On for the computer; the phone's engine
+  publishes into staging, so its check is in the MediaStore import instead
+  (against files the app saved and the chosen folder).
+- **`file-transfer-duplicates-v1`.** A peer that advertises it is told
+  `FileOutcome::Duplicate`; others hear `Committed` (frames are positional
+  MessagePack, so a new variant can't go to an older peer).
+- **Selection.** The phone leaves out a file picked twice (same inode, or the
+  same name, size and time).
+- Both UIs show "N already here / on this phone / on <computer>".
+- **Not done:** skipping before the bytes are sent (needs per-file hashes in
+  the offer).

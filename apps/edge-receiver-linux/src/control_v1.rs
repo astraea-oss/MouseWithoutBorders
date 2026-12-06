@@ -254,6 +254,7 @@ fn file_transfer(view: TransferView, folder: Option<&Path>) -> FileTransfer {
         state: view.state,
         files: view.files,
         sizes: view.sizes,
+        duplicates: view.duplicates,
         done_bytes: view.done_bytes,
         total_bytes: view.total_bytes,
     }
@@ -823,6 +824,7 @@ mod tests {
                                 state: "waiting for you".into(),
                                 files: vec!["a.jpg".into(), "b.pdf".into()],
                                 sizes: vec![3, 5],
+                                duplicates: 0,
                                 done_bytes: 0,
                                 total_bytes: 8,
                             }])

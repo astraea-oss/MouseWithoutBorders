@@ -39,6 +39,8 @@ pub(crate) struct PhoneFiles {
     sender: Option<Sender>,
     /// For "Received 3 files from Pixel".
     saved: u32,
+    /// Of those, already here (identical) and not saved again.
+    duplicates: u32,
     /// The hub's mode the receiver was last configured with.
     mode: edge_protocol::FilesMode,
 }
@@ -54,14 +56,23 @@ fn blocking<T>(work: impl FnOnce() -> T) -> T {
 impl PhoneFiles {
     /// Starts for a phone that negotiated files and holds the grant. The
     /// first frames announce where files go and offer any queued send.
-    pub fn start(hub: FilesHub, phone: &str, phone_name: &str) -> anyhow::Result<(Self, Outgoing)> {
+    /// `duplicates`: the phone understands "already there" results; files
+    /// already in the download folder are kept either way, never copied
+    /// again.
+    pub fn start(
+        hub: FilesHub,
+        phone: &str,
+        phone_name: &str,
+        duplicates: bool,
+    ) -> anyhow::Result<(Self, Outgoing)> {
         let settings = hub.settings().clone();
         let storage = RealStorage::new(&settings.download_dir, &settings.records_dir);
         let config = Config {
             limits: settings.limits,
             mode: settings.mode,
         };
-        let receiver = blocking(|| Receiver::new(storage, phone, config, unix_ms()))?;
+        let mut receiver = blocking(|| Receiver::new(storage, phone, config, unix_ms()))?;
+        receiver.set_dedupe(true, duplicates);
         let mut files = Self {
             hub,
             phone: phone.into(),
@@ -69,6 +80,7 @@ impl PhoneFiles {
             receiver,
             sender: None,
             saved: 0,
+            duplicates: 0,
             mode: settings.mode,
         };
         let mut out = Outgoing::default();
@@ -211,6 +223,7 @@ impl PhoneFiles {
                     state: "waiting for you".into(),
                     files: files.iter().map(|(name, _)| name.clone()).collect(),
                     sizes: files.iter().map(|(_, size)| *size).collect(),
+                    duplicates: 0,
                     done_bytes: 0,
                     total_bytes,
                 });
@@ -230,6 +243,7 @@ impl PhoneFiles {
                 total_bytes,
             } => {
                 self.saved = 0;
+                self.duplicates = 0;
                 let exists = self.hub.list().iter().any(|view| view.id == transfer_id);
                 if exists {
                     self.hub
@@ -243,6 +257,7 @@ impl PhoneFiles {
                         state: "receiving".into(),
                         files: files.iter().map(|(name, _)| name.clone()).collect(),
                         sizes: files.iter().map(|(_, size)| *size).collect(),
+                        duplicates: 0,
                         done_bytes: 0,
                         total_bytes,
                     });
@@ -259,9 +274,14 @@ impl PhoneFiles {
                 transfer_id,
                 index,
                 name,
+                duplicate,
                 ..
             } => {
                 self.saved += 1;
+                if duplicate {
+                    self.duplicates += 1;
+                    self.hub.modify(transfer_id, |view| view.duplicates += 1);
+                }
                 // The name it was saved under, which may differ from the
                 // offered one when that was taken.
                 self.hub.modify(transfer_id, |view| {
@@ -279,9 +299,14 @@ impl PhoneFiles {
                     view.state = format!("saved to {folder}");
                     view.done_bytes = view.total_bytes;
                 });
+                let body = match self.duplicates {
+                    0 => format!("Saved to {folder}"),
+                    n if n == self.saved => format!("All of them were already in {folder}"),
+                    n => format!("Saved to {folder}; {n} were already there"),
+                };
                 notify(
                     &format!("Received {} file(s) from {}", self.saved, self.phone_name),
-                    &format!("Saved to {folder}"),
+                    &body,
                 )
                 .await;
             }

@@ -53,6 +53,8 @@ pub enum Update {
         transfer_id: [u8; 16],
         index: u32,
         name: String,
+        /// The receiver already had it and kept that copy.
+        duplicate: bool,
     },
     Finished {
         transfer_id: [u8; 16],
@@ -272,13 +274,15 @@ impl Sender {
 
     fn result(&mut self, index: u32, outcome: FileOutcome, now_ms: u64) -> Vec<Out> {
         self.last_progress_ms = now_ms;
+        let duplicate = matches!(outcome, FileOutcome::Duplicate { .. });
         match outcome {
-            FileOutcome::Committed { display_name } => {
+            FileOutcome::Committed { display_name } | FileOutcome::Duplicate { display_name } => {
                 self.committed.insert(index, display_name.clone());
                 let mut out = vec![Out::Update(Update::Saved {
                     transfer_id: self.transfer_id,
                     index,
                     name: display_name,
+                    duplicate,
                 })];
                 if self.committed.len() == self.entries.len() {
                     self.phase = Phase::Finished;

@@ -194,6 +194,106 @@ fn files_arrive_whole_with_safe_names_including_empty_ones() {
 }
 
 #[test]
+fn identical_files_are_kept_once_and_same_names_with_new_bytes_are_numbered() {
+    let photo = content(7, 120_000);
+    let other = content(8, 120_000);
+    let mut receiver = receiver_with(MemStorage::new(), FilesMode::AutoAccept);
+    receiver.set_dedupe(true, true);
+    let mut now = 0;
+
+    let (first, _) = outgoing(&[("26.jpg", photo.clone())]);
+    let log = run(
+        &mut Sender::new([1; 16], first, 0),
+        &mut receiver,
+        &mut now,
+        None,
+    );
+    assert!(finished(&log));
+
+    // The same photo again under another name, a new photo under a taken
+    // name, and the same photo twice in one batch.
+    let (again, _) = outgoing(&[
+        ("IMG_1.jpg", photo.clone()),
+        ("26.jpg", other.clone()),
+        ("IMG_1 copy.jpg", photo.clone()),
+    ]);
+    let log = run(
+        &mut Sender::new([2; 16], again, now),
+        &mut receiver,
+        &mut now,
+        None,
+    );
+    assert!(finished(&log), "{:?}", log.sender_updates);
+
+    let published = receiver.storage().published_files();
+    assert_eq!(published.len(), 2, "{:?}", published.keys());
+    assert_eq!(published["26.jpg"], photo);
+    assert_eq!(published["26 (1).jpg"], other);
+    let saved: Vec<(String, bool)> = log
+        .sender_updates
+        .iter()
+        .filter_map(|update| match update {
+            sender::Update::Saved {
+                name, duplicate, ..
+            } => Some((name.clone(), *duplicate)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        saved,
+        [
+            ("26.jpg".into(), true),
+            ("26 (1).jpg".into(), false),
+            ("26.jpg".into(), true)
+        ]
+    );
+    assert!(receiver.storage().partial_names().is_empty());
+}
+
+#[test]
+fn a_sender_without_the_extension_hears_committed_for_a_duplicate() {
+    let photo = content(9, 50_000);
+    let mut receiver = receiver_with(MemStorage::new(), FilesMode::AutoAccept);
+    receiver.set_dedupe(true, false);
+    let mut now = 0;
+    for (id, name) in [([1; 16], "a.jpg"), ([2; 16], "b.jpg")] {
+        let (files, _) = outgoing(&[(name, photo.clone())]);
+        let log = run(
+            &mut Sender::new(id, files, now),
+            &mut receiver,
+            &mut now,
+            None,
+        );
+        assert!(finished(&log));
+        assert!(!log.to_sender.iter().any(|event| matches!(
+            event,
+            PhoneEvent::FileResult {
+                outcome: edge_protocol::FileOutcome::Duplicate { .. },
+                ..
+            }
+        )));
+    }
+    assert_eq!(receiver.storage().published_files().len(), 1);
+}
+
+#[test]
+fn without_dedupe_every_copy_is_kept() {
+    let photo = content(10, 50_000);
+    let mut receiver = receiver_with(MemStorage::new(), FilesMode::AutoAccept);
+    let mut now = 0;
+    for id in [[1; 16], [2; 16]] {
+        let (files, _) = outgoing(&[("a.jpg", photo.clone())]);
+        run(
+            &mut Sender::new(id, files, now),
+            &mut receiver,
+            &mut now,
+            None,
+        );
+    }
+    assert_eq!(receiver.storage().published_files().len(), 2);
+}
+
+#[test]
 fn a_repeated_offer_never_duplicates_and_resumes_partials() {
     let files = [
         ("a.bin", content(3, 400_000)),
@@ -696,5 +796,22 @@ mod real {
             std::fs::read(dir.path().join("dl/x.bin")).unwrap(),
             files[0].1
         );
+    }
+
+    #[test]
+    fn real_storage_finds_same_size_files_and_reads_them_without_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let dl = dir.path().join("dl");
+        let mut storage = RealStorage::new(&dl, dir.path().join("records"));
+        storage.prepare().unwrap();
+        std::fs::write(dl.join("a.jpg"), b"12345").unwrap();
+        std::fs::write(dl.join("b.jpg"), b"123").unwrap();
+        std::fs::write(dl.join(".hidden"), b"12345").unwrap();
+        std::os::unix::fs::symlink(dl.join("a.jpg"), dl.join("link.jpg")).unwrap();
+        assert_eq!(storage.published_with_size(5).unwrap(), ["a.jpg"]);
+        let mut buf = [0; 8];
+        assert_eq!(storage.read_published("a.jpg", 1, &mut buf).unwrap(), 4);
+        assert_eq!(&buf[..4], b"2345");
+        assert!(storage.read_published("link.jpg", 0, &mut buf).is_err());
     }
 }

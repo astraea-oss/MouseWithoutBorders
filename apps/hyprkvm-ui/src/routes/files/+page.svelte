@@ -6,7 +6,7 @@
   import { Card, Label, Pill, StatusDot, Switch } from '@hyprkvm/hypr-ui';
   import { actions, asError, backend } from '../../lib/backend.svelte';
   import { tail } from '../../lib/feedback.svelte';
-  import { Speed, asking, bytes, clock, finished, headline, percent, perFile, running, succeeded, tagOf, why } from '../../lib/files';
+  import { Speed, asking, bytes, clock, finished, headline, percent, perFile, running, savedLine, succeeded, tagOf, why } from '../../lib/files';
   import type { FileTransfer } from '../../lib/types';
 
   /** The backend refuses an unanswered offer after two minutes. */
@@ -146,8 +146,8 @@
         <span class="label meta"><b>{bytes(t.done_bytes)} / {bytes(t.total_bytes)}</b><span>{rate > 0 ? `${bytes(rate)}/s` : '–'}</span><span>{rate > 0 ? `${clock((t.total_bytes - t.done_bytes) / rate)} left` : '–'}</span></span>
       {:else if phase === 'done'}
         <span class="label"><StatusDot state="on" /> Saved to {folder}</span>
-        <span class="display big">Saved</span>
-        <span class="label">{headline(t.files)} · {bytes(t.total_bytes)}</span>
+        <span class="display big">{t.duplicates && t.duplicates === t.files.length ? 'Already' : 'Saved'}</span>
+        <span class="label">{savedLine(t)} · {bytes(t.total_bytes)}</span>
       {:else}
         <span class="label">{t.phone_name}</span>
         <span class="display big">{t.state === 'declined' ? 'Declined' : t.state === 'cancelled' ? 'Stopped' : 'Failed'}</span>

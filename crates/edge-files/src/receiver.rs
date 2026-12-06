@@ -65,6 +65,9 @@ pub enum Update {
         name: String,
         /// As the sender described it.
         mime: String,
+        /// An identical file was already there (named `name`); it was kept
+        /// and nothing new was saved.
+        duplicate: bool,
     },
     Finished {
         transfer_id: [u8; 16],
@@ -127,6 +130,10 @@ pub struct Receiver<S: Storage> {
     asking: Option<Offer>,
     queue: VecDeque<Offer>,
     active: Option<Active>,
+    /// Keep an existing identical file instead of saving another copy.
+    dedupe: bool,
+    /// The sender understands `FileOutcome::Duplicate`.
+    report_duplicates: bool,
 }
 
 fn peer_hex(peer: &str) -> String {
@@ -158,6 +165,8 @@ impl<S: Storage> Receiver<S> {
             asking: None,
             queue: VecDeque::new(),
             active: None,
+            dedupe: false,
+            report_duplicates: false,
         };
         receiver.recover()?;
         receiver.expire_partials(now_ms)?;
@@ -170,6 +179,14 @@ impl<S: Storage> Receiver<S> {
 
     pub fn into_storage(self) -> S {
         self.storage
+    }
+
+    /// Keeps an identical file that's already in the download directory
+    /// instead of saving another copy; `report` when the sender understands
+    /// `FileOutcome::Duplicate` (otherwise it hears `Committed`).
+    pub fn set_dedupe(&mut self, dedupe: bool, report: bool) {
+        self.dedupe = dedupe;
+        self.report_duplicates = report;
     }
 
     pub fn set_config(&mut self, config: Config) {
@@ -225,6 +242,7 @@ impl<S: Storage> Receiver<S> {
                     sha256: sha256.clone(),
                     committed_ms: record.created_ms,
                     moved,
+                    duplicate: false,
                 };
                 if let Some(display_name) = found {
                     // The partial name may still link the same file.
@@ -872,14 +890,20 @@ impl<S: Storage> Receiver<S> {
             out.push(result(id, index, FileOutcome::HashMismatch));
             return Ok(out);
         }
-        let display_name = self
+        let (display_name, duplicate) = self
             .publish(id, index, &entry, &key, hash, now_ms)
             .map_err(|_| FileCancelReason::WriteFailed)?;
         out.push(result(
             id,
             index,
-            FileOutcome::Committed {
-                display_name: display_name.clone(),
+            if duplicate && self.report_duplicates {
+                FileOutcome::Duplicate {
+                    display_name: display_name.clone(),
+                }
+            } else {
+                FileOutcome::Committed {
+                    display_name: display_name.clone(),
+                }
             },
         ));
         out.push(Out::Update(Update::Saved {
@@ -887,6 +911,7 @@ impl<S: Storage> Receiver<S> {
             index,
             name: display_name,
             mime: entry.mime.clone(),
+            duplicate,
         }));
         let record = self.receipts.get(&self.peer, id);
         let all_committed = record.is_some_and(|record| {
@@ -899,7 +924,32 @@ impl<S: Storage> Receiver<S> {
         Ok(out)
     }
 
-    /// The publication transaction; returns the name it was published under.
+    /// An already published file with these exact bytes, if any.
+    fn find_duplicate(&mut self, size: u64, hash: [u8; 32]) -> Option<String> {
+        let candidates = self.storage.published_with_size(size).ok()?;
+        let mut buf = vec![0; 256 * 1024];
+        'candidates: for name in candidates {
+            let mut hasher = Sha256::new();
+            let mut offset = 0;
+            while offset < size {
+                let want = ((size - offset) as usize).min(buf.len());
+                match self.storage.read_published(&name, offset, &mut buf[..want]) {
+                    Ok(0) | Err(_) => continue 'candidates,
+                    Ok(read) => {
+                        hasher.update(&buf[..read]);
+                        offset += read as u64;
+                    }
+                }
+            }
+            if <[u8; 32]>::from(hasher.finalize()) == hash {
+                return Some(name);
+            }
+        }
+        None
+    }
+
+    /// The publication transaction; returns the name it was published under,
+    /// and whether that's an identical file that was already there.
     fn publish(
         &mut self,
         id: [u8; 16],
@@ -908,7 +958,27 @@ impl<S: Storage> Receiver<S> {
         key: &str,
         hash: [u8; 32],
         now_ms: u64,
-    ) -> std::io::Result<String> {
+    ) -> std::io::Result<(String, bool)> {
+        if self.dedupe
+            && let Some(existing) = self.find_duplicate(entry.size, hash)
+        {
+            // Recorded first: a crash before the partial goes leaves an
+            // orphan that start-up removes, never a second copy.
+            self.set_entry(
+                id,
+                index,
+                Some(EntryRecord::Committed {
+                    display_name: existing.clone(),
+                    size: entry.size,
+                    sha256: hex::encode(hash),
+                    committed_ms: now_ms,
+                    moved: false,
+                    duplicate: true,
+                }),
+            )?;
+            let _ = self.storage.remove_partial(key);
+            return Ok((existing, true));
+        }
         // 1. Partial data and its directory entry are durable.
         self.storage.sync_partial(key)?;
         let (_, file_id) = self
@@ -939,9 +1009,10 @@ impl<S: Storage> Receiver<S> {
                 sha256: hex::encode(hash),
                 committed_ms: now_ms,
                 moved: false,
+                duplicate: false,
             }),
         )?;
-        Ok(display_name)
+        Ok((display_name, false))
     }
 
     fn set_entry(

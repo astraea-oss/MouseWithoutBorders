@@ -3,7 +3,7 @@
   // dot-matrix word and a footer, beside a phone drawn in dots, with
   // small buttons for what can be done to the phone right now. With no phone
   // paired it offers to add one.
-  import { bytes, finished, headline, percent, running, succeeded, why } from './files';
+  import { bytes, finished, headline, percent, running, savedLine, succeeded, why } from './files';
   import type { FileTransfer, PhoneState } from './types';
 
   let {
@@ -39,7 +39,7 @@
     const t = transfer;
     if (!t) return '';
     const what = headline(t.files);
-    if (succeeded(t)) return t.incoming ? `Saved ${what}` : `Sent ${what}`;
+    if (succeeded(t)) return t.incoming ? savedLine(t) : `Sent ${what}`;
     if (finished(t)) return t.state === 'cancelled' || t.state === 'declined' ? `Stopped · ${what}` : `Failed · ${why(t)}`;
     if (running(t)) return `${t.incoming ? 'Receiving' : 'Sending'} ${what} · ${bytes(t.done_bytes)} of ${bytes(t.total_bytes)}`;
     if (t.state === 'waiting for you') return `${what} waiting for you`;
