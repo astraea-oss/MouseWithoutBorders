@@ -49,6 +49,8 @@ pub enum Update {
     },
     Accepted {
         transfer_id: [u8; 16],
+        /// (name, size) as offered, in order: files arrive in this order.
+        files: Vec<(String, u64)>,
         total_bytes: u64,
     },
     Progress {
@@ -526,10 +528,32 @@ impl<S: Storage> Receiver<S> {
         if accept {
             self.accept(offer, now_ms)
         } else {
-            let mut out = vec![reject(transfer_id, FileRejection::Declined)];
-            out.extend(self.next_offer(now_ms));
-            out
+            self.refused(transfer_id, FileRejection::Declined, now_ms)
         }
+    }
+
+    /// Answers the offer waiting for a person without one: `CannotAsk` when
+    /// there's no way to ask (notifications are off on the phone).
+    pub fn refuse(
+        &mut self,
+        transfer_id: [u8; 16],
+        reason: FileRejection,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        if self
+            .asking
+            .take_if(|offer| offer.transfer_id == transfer_id)
+            .is_none()
+        {
+            return Vec::new();
+        }
+        self.refused(transfer_id, reason, now_ms)
+    }
+
+    fn refused(&mut self, transfer_id: [u8; 16], reason: FileRejection, now_ms: u64) -> Vec<Out> {
+        let mut out = vec![reject(transfer_id, reason)];
+        out.extend(self.next_offer(now_ms));
+        out
     }
 
     fn accept(&mut self, offer: Offer, now_ms: u64) -> Vec<Out> {
@@ -594,6 +618,11 @@ impl<S: Storage> Receiver<S> {
         })));
         out.push(Out::Update(Update::Accepted {
             transfer_id: id,
+            files: offer
+                .entries
+                .iter()
+                .map(|e| (e.name.clone(), e.size))
+                .collect(),
             total_bytes: offer.total_bytes,
         }));
         let all_committed = replay

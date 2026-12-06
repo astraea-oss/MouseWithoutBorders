@@ -3,7 +3,9 @@
 Status: M1 implemented on both sides 2026-12-05 (see
 [Implementation notes](#implementation-notes) and the
 [test record](../testing/file-transfer-m1.md)); the M0 measurements and the
-M1 gate need the CMF phone, and M2–M6 are not started. Branch: `feature/media-remote-and-file-transfer`.
+M1 gate need the CMF phone. M2 (the phone experience) is implemented and
+tested on the emulator 2026-12-06; its device checks need the CMF phone. M3–M6
+are not started. Branch: `feature/media-remote-and-file-transfer`.
 Related: [live grants](live-grants.md) (prerequisite),
 [media remote](media-remote.md).
 
@@ -657,7 +659,7 @@ Each HyprMobile milestone names the edge-kvm commit it requires.
 
 **M2 — phone experience.** The mockup ([`docs/mockups/file-transfer.html`](../mockups/file-transfer.html), round 1 drafted 2026-12-06; picked: Pick D Grid, Send A Ledger, Phone asks B Takeover, Computer asks A Popup), the Files tile and page,
 `SendFileActivity`, Photo Picker, staging, the offer notification, history and
-the custom-folder option.
+the custom-folder option. Implemented 2026-12-06; see the M2 notes below.
 
 **M3 — computer → phone polish.** The portal picker, offer and completion
 notification actions, file-manager integrations, and the egui save-folder
@@ -765,3 +767,48 @@ M1, edge-kvm half (2026-12-05):
   file again at the next start; writing straight into pending MediaStore
   entries (the plan's design) is M4. The phone auto-accepts from its own
   paired computer until M2's offer notification.
+
+M2, the phone experience (HyprMobile, 2026-12-06):
+
+- **edge-files.** The receiver's `Update::Accepted` now carries the offered
+  `(name, size)` list (files arrive in that order, so the phone derives
+  per-file progress from sizes and the byte count), and `Receiver::refuse`
+  answers a waiting offer with any rejection (`CannotAsk`).
+- **Picking.** The Files page (Pick D, Grid) keeps the selection in hypr-core
+  as descriptors Rust owns, with 240 px JPEG thumbnails, until Send. The
+  Photo Picker hides real names on Android 14+ (`26.jpg`), so those items are
+  named like a camera does from their date taken (`IMG_20261206_125432.jpg`);
+  the document picker keeps real names.
+- **Share sheet.** `SendFileActivity` ("Send file to computer") stages every
+  item into app-private storage (4 GiB cap, 256 MiB reserve) and sends at
+  once. It stays open (invisibly) until the copies are made, since the share
+  grant can end with it.
+- **Asking.** Computer → phone asks by default: the Takeover (03 B) over any
+  page while the app is open, and a high-priority notification with Decline,
+  Accept and Always accept (lock screen visible). If notifications are off and
+  auto-accept isn't set, the offer is refused with `CannotAsk`. "Always
+  accept" is stored as `file-auto-accept` in the app's data directory.
+- **Progress.** The Ledger (02 A) shows the total, speed, time left and a bar
+  per file. A low-priority notification shows the batch's progress with
+  Cancel, then a completion notification (tap opens a single received file).
+- **History** keeps the last 50 finished transfers (metadata only) in
+  `file-history.toml`; a received file opens by the name it was saved under
+  (Kotlin remembers its content URI). Clearing never deletes files.
+- **Custom folder.** `ACTION_OPEN_DOCUMENT_TREE`, persisted; received files
+  are copied in after verification. Deviation: if that copy fails, the file
+  goes to the default place with a toast, rather than staying staged behind a
+  "Save to Downloads instead" prompt.
+- **Emulator checks (2026-12-06):** Photo Picker and document picker
+  selection with thumbnails and take-out; phone → computer (4 photos;
+  SHA-256 equal); cancel of a mixed batch mid-transfer ("Stopped · 1 of 3
+  arrived"); computer → phone via the Takeover and via the notification with
+  the app in the background (40 MB video, PDF, photo; SHA-256 equal, landing
+  in Movies, Download and Pictures/HyprMobile); decline; Always accept (the
+  queued offer and the next one went without asking); multi-file share from
+  the Files app; custom folder; history across a restart.
+- **Still to check on the CMF phone:** the lock-screen offer, Nothing OS's
+  Photo Picker and share sheet, the gesture-navigation inset (the dock clears
+  48 px for a 3-button bar), and a large transfer resuming after the phone
+  process is killed.
+- **Noted, not changed:** a cancelled send leaves the computer's partial in
+  `.hyprkvm-partial` for a resume until it expires (engine behaviour from M1).

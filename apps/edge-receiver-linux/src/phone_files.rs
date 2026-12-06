@@ -211,6 +211,7 @@ impl PhoneFiles {
             receiver::Update::Accepted {
                 transfer_id,
                 total_bytes,
+                ..
             } => {
                 self.saved = 0;
                 let exists = self.hub.list().iter().any(|view| view.id == transfer_id);
