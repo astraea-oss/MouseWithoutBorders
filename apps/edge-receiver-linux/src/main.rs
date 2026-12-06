@@ -109,6 +109,7 @@ mod phone_pairing;
 mod phone_players;
 #[cfg(target_os = "linux")]
 mod phone_projection;
+mod phone_remote_udp;
 mod phone_remote_video;
 mod phone_remote_view;
 mod phone_window_focus;

@@ -64,6 +64,12 @@ pub const PHONE_WINDOW_TYPING_EXTENSION: &str = "phone-window-typing-v1";
 /// Both peers, with [`PHONE_WINDOW_VIDEO_EXTENSION`]: the phone can switch a
 /// video view between Text and Media mode ([`PhoneEvent::RemoteVideoMode`]).
 pub const PHONE_WINDOW_VIDEO_MODES_EXTENSION: &str = "phone-window-video-modes-v1";
+/// Both peers, with [`PHONE_WINDOW_VIDEO_EXTENSION`]: a video view's frames
+/// may travel over their own encrypted UDP stream (`edge-video`), offered
+/// with [`PhoneEvent::RemoteVideoUdpOffer`], so they never queue ahead of
+/// control traffic on this connection. Until the stream works, and whenever
+/// it stops working, frames keep coming over this connection.
+pub const PHONE_WINDOW_VIDEO_UDP_EXTENSION: &str = "phone-window-video-udp-v1";
 /// Both peers: the receiver reports the phone's grants with
 /// [`PhoneEvent::GrantsChanged`] at admission and after every change, instead
 /// of closing the session so the phone reconnects.
@@ -340,6 +346,22 @@ pub enum PhoneEvent {
     RemoteVideoMode {
         view_id: u64,
         media: bool,
+    },
+    /// Phone → receiver, with [`PHONE_WINDOW_VIDEO_UDP_EXTENSION`], after a
+    /// `RemoteViewRequest`: this view's frames may come to `udp_port` instead.
+    RemoteVideoUdpOffer {
+        view_id: u64,
+        udp_port: u16,
+    },
+    /// Receiver → phone, with [`PHONE_WINDOW_VIDEO_UDP_EXTENSION`]: the
+    /// stream's keys. Datagrams follow from the receiver; the first frame over
+    /// UDP is a keyframe. Frames are `RemoteVideoFrame`s, encoded as on this
+    /// connection, whole (never as chunks).
+    RemoteVideoUdpStart {
+        view_id: u64,
+        session_id: [u8; 16],
+        session_salt: [u8; 4],
+        session_key: [u8; 32],
     },
     /// Receiver → phone, with [`PHONE_GRANTS_EXTENSION`]: everything this phone
     /// may now use, by name (`clipboard`, `media`, …). Sent at admission and
@@ -1925,6 +1947,16 @@ mod tests {
             },
             PhoneEvent::AudioInvite {
                 direction: AudioDirection::ToPhone,
+            },
+            PhoneEvent::RemoteVideoUdpOffer {
+                view_id: 2,
+                udp_port: 40_001,
+            },
+            PhoneEvent::RemoteVideoUdpStart {
+                view_id: 2,
+                session_id: [4; 16],
+                session_salt: [5; 4],
+                session_key: [6; 32],
             },
         ] {
             let frame = Frame::Phone(event);

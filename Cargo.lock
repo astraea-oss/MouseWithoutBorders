@@ -1160,6 +1160,7 @@ dependencies = [
  "edge-protocol",
  "edge-runtime",
  "edge-ui",
+ "edge-video",
  "futures-util",
  "getrandom 0.2.17",
  "gstreamer",
@@ -1210,6 +1211,14 @@ dependencies = [
  "tempfile",
  "tracing",
  "winit",
+]
+
+[[package]]
+name = "edge-video"
+version = "0.1.0"
+dependencies = [
+ "chacha20poly1305",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

@@ -1,0 +1,217 @@
+//! A video view's own UDP stream (`phone-window-video-udp-v1`), so frames
+//! never queue ahead of control traffic on the phone's TCP connection.
+//!
+//! The phone offers a port; the receiver answers with fresh keys over the
+//! encrypted connection and probes the port, which also opens the path back
+//! through this machine's firewall. Frames switch over at the first keyframe
+//! after the phone answers, and switch back to TCP (with a keyframe) if the
+//! phone stops answering. See the phone's docs/video-pipeline.md.
+//!
+//! - `EDGE_KVM_VIDEO_UDP=0` turns it off: phones keep getting frames over TCP.
+//! - `EDGE_KVM_VIDEO_UDP_LOSS=<percent>` drops that share of outgoing
+//!   datagrams, for testing recovery on a real link.
+
+use std::{
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use edge_video::{Keys, RateControl, Sender};
+use tokio::{net::UdpSocket, time::Instant};
+
+use crate::phone_remote_video::Mode;
+
+/// No answer to the probes this long after the offer: stay on TCP.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
+/// No report this long while frames go over UDP: back to TCP.
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) fn enabled() -> bool {
+    std::env::var("EDGE_KVM_VIDEO_UDP").map_or(true, |value| value != "0")
+}
+
+fn test_loss() -> f64 {
+    std::env::var("EDGE_KVM_VIDEO_UDP_LOSS")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .map_or(0.0, |percent| (percent / 100.0).clamp(0.0, 1.0))
+}
+
+/// The bitrate range rate control works within, kbit/s.
+fn limits(mode: Mode) -> (u32, u32) {
+    match mode {
+        Mode::Text => (1_000, 20_000),
+        Mode::Media => (2_000, 20_000),
+    }
+}
+
+/// How the stream is doing, for the worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Health {
+    /// Waiting for the phone's first answer.
+    Waiting,
+    Working,
+    /// Give up on it: the phone never answered, or stopped.
+    Failed(&'static str),
+}
+
+pub(crate) struct Stream {
+    socket: UdpSocket,
+    sender: Sender,
+    opened: Instant,
+    /// Frames go over this stream (from a keyframe on).
+    pub live: bool,
+    /// The bitrate cap last handed to the encoder.
+    applied_kbps: Option<u32>,
+    loss: f64,
+    rng: u64,
+    dropped: u64,
+    logged: Instant,
+}
+
+impl Stream {
+    pub async fn open(phone: SocketAddr, keys: &Keys, mode: Mode) -> Result<Self> {
+        let local: SocketAddr = if phone.is_ipv4() {
+            (Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, 0).into()
+        };
+        let socket = UdpSocket::bind(local)
+            .await
+            .context("couldn't open a UDP socket for video")?;
+        socket
+            .connect(phone)
+            .await
+            .context("couldn't address the phone's video port")?;
+        let (min, max) = limits(mode);
+        let now = Instant::now();
+        let loss = test_loss();
+        if loss > 0.0 {
+            tracing::warn!(
+                percent = loss * 100.0,
+                "dropping remote video datagrams for testing"
+            );
+        }
+        Ok(Self {
+            socket,
+            sender: Sender::new(keys, RateControl::new(min, max), now.into_std()),
+            opened: now,
+            live: false,
+            applied_kbps: None,
+            loss,
+            rng: 0x2545_f491_4f6c_dd1d ^ u64::from(phone.port()),
+            dropped: 0,
+            logged: now,
+        })
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        let (min, max) = limits(mode);
+        self.sender.rate_mut().set_limits(min, max);
+    }
+
+    pub fn confirmed(&self) -> bool {
+        self.sender.confirmed()
+    }
+
+    pub fn send_frame(&mut self, frame_id: u64, keyframe: bool, payload: Vec<u8>) -> Result<()> {
+        self.sender
+            .send_frame(frame_id, keyframe, payload)
+            .map_err(anyhow::Error::from)
+    }
+
+    /// When there's next something to send.
+    pub fn wake(&self) -> Option<Instant> {
+        let now = std::time::Instant::now();
+        self.sender.next_wake(now).map(Instant::from_std)
+    }
+
+    /// Sends what pacing allows now.
+    pub async fn flush(&mut self) {
+        let now = std::time::Instant::now();
+        while let Some(datagram) = self.sender.poll_transmit(now) {
+            if self.loss > 0.0 && self.roll() < self.loss {
+                self.dropped += 1;
+                continue;
+            }
+            // A full send buffer or an unreachable port is loss, which the
+            // stream already recovers from.
+            if let Err(error) = self.socket.send(&datagram).await {
+                tracing::debug!(%error, "remote video datagram not sent");
+            }
+        }
+    }
+
+    /// Waits for the phone's next report and handles it. Returns the new
+    /// bitrate cap for the encoder when it changed (`Some(None)`: uncapped).
+    pub async fn receive(&mut self, buffer: &mut [u8]) -> Option<Option<u32>> {
+        let read = match self.socket.recv(buffer).await {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::debug!(%error, "remote video socket");
+                // Don't spin on a socket that keeps failing.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                return None;
+            }
+        };
+        if let Err(error) = self
+            .sender
+            .receive(&buffer[..read], std::time::Instant::now())
+        {
+            tracing::debug!(%error, "ignored a video datagram");
+            return None;
+        }
+        let rate = self.sender.rate();
+        let cap = (rate.target_kbps() < rate.max_kbps()).then(|| rate.target_kbps());
+        if cap == self.applied_kbps {
+            return None;
+        }
+        self.applied_kbps = cap;
+        Some(cap)
+    }
+
+    pub fn health(&self) -> Health {
+        let now = Instant::now();
+        match self.sender.heard() {
+            None if now.duration_since(self.opened) > CONFIRM_TIMEOUT => {
+                Health::Failed("the phone never answered on UDP")
+            }
+            None => Health::Waiting,
+            Some(heard) if self.live && heard.elapsed() > SILENCE_TIMEOUT => {
+                Health::Failed("the phone stopped answering on UDP")
+            }
+            Some(_) => Health::Working,
+        }
+    }
+
+    /// Logs the stream's numbers every ten seconds while it carries frames.
+    pub fn report(&mut self, view_id: u64) {
+        if !self.live || self.logged.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        self.logged = Instant::now();
+        let stats = self.sender.stats();
+        let ms = |d: Option<Duration>| d.map(|d| format!("{:.1}", d.as_secs_f64() * 1000.0));
+        tracing::info!(
+            view_id,
+            datagrams = stats.datagrams,
+            mb = format!("{:.1}", stats.bytes as f64 / 1_048_576.0),
+            resent = stats.resent,
+            probes = stats.probes,
+            test_dropped = self.dropped,
+            loss = format!("{:.3}", stats.loss),
+            rtt_ms = ms(stats.rtt),
+            min_rtt_ms = ms(stats.min_rtt),
+            target_kbps = self.sender.rate().target_kbps(),
+            "remote video udp"
+        );
+    }
+
+    fn roll(&mut self) -> f64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng >> 11) as f64 / (1_u64 << 53) as f64
+    }
+}
