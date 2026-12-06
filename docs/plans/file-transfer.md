@@ -655,7 +655,7 @@ Each HyprMobile milestone names the edge-kvm commit it requires.
   - full duplex.
 - [ ] **Run the M1 gate** and decide the phone transport.
 
-**M2 — phone experience.** The mockup ([`docs/mockups/file-transfer.html`](../mockups/file-transfer.html), round 1 drafted 2026-12-06; variants awaiting a pick), the Files tile and page,
+**M2 — phone experience.** The mockup ([`docs/mockups/file-transfer.html`](../mockups/file-transfer.html), round 1 drafted 2026-12-06; picked Send A Ledger, Phone asks B Takeover, Computer asks A Popup; Pick is in round 2, mixing A and C), the Files tile and page,
 `SendFileActivity`, Photo Picker, staging, the offer notification, history and
 the custom-folder option.
 

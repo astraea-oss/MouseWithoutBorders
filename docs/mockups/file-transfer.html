@@ -219,6 +219,31 @@ code{font-family:var(--mono);font-size:.85em}
 .fab.open .opts .pill:nth-child(1){transition-delay:.05s}
 .fabscrim{position:absolute;inset:0;background:rgba(0,0,0,.6);z-index:4;animation:fadein .2s both}
 
+/* ---------- 01+ Mix ---------- */
+.bmp{animation:bump .35s var(--ease)}
+.ctr.mini{align-items:stretch;gap:10px}
+.ctr.mini .big{font-size:84px;line-height:.82;margin:4px 0 2px}
+.srcs.slim .src{flex-direction:row;align-items:center;gap:12px;padding:14px 16px}
+.src.cnt{gap:14px;padding:16px 16px 14px}
+.src.cnt .srct{display:flex;justify-content:space-between;align-items:center;width:100%;color:var(--grey)}
+.src.cnt .display{font-size:58px;line-height:.85;display:block;color:var(--white)}
+.src.cnt .display.z{color:var(--line)}
+.src.cnt .srcl{display:flex;justify-content:space-between;align-items:center;width:100%}
+.src.cnt .srcl b{font-size:15px}
+.src.cnt .srcl svg{width:16px;height:16px;color:var(--grey)}
+.pilehero{display:grid;grid-template-columns:minmax(0,1fr) 124px;gap:6px;align-items:center;padding:22px;min-height:200px}
+.pilehero>div{display:grid;justify-items:start}
+.pilehero .big{font-size:96px;line-height:.82;display:block;margin:10px 0 12px}
+.pile{position:relative;width:124px;height:140px;border:none;background:none;padding:0}
+.pile .pl{position:absolute;left:50%;top:50%;width:88px;height:88px;margin:-44px 0 0 -44px;border-radius:var(--radius-small);transform:translate(var(--x),var(--y)) rotate(var(--r));transition:transform .35s var(--ease);box-shadow:0 12px 26px rgba(0,0,0,.7)}
+.pile .pl .th{width:100%;height:100%;border-radius:inherit;font-size:12px}
+.pile .pl.drop{animation:drop .5s var(--ease) both;animation-delay:var(--d,0ms)}
+.pile .pl.empty{border:1px dashed var(--line);box-shadow:none}
+.pile:hover:not(:disabled) .pl:last-child{transform:translate(var(--x),calc(var(--y) - 6px)) rotate(var(--r))}
+@keyframes drop{from{opacity:0;transform:translate(0,-70px) rotate(0) scale(1.25)}}
+.rsheet>.muted,.rsheet>.pill{flex:none}
+.rsheet .oscroll{padding:4px 0}
+
 /* Home tile states */
 .tilerow{display:flex;gap:10px;margin:0 0 20px;flex-wrap:wrap}
 .mtile{width:118px;aspect-ratio:1;display:flex;flex-direction:column;justify-content:space-between;padding:14px;border-radius:20px;background:var(--surface)}
@@ -428,7 +453,7 @@ code{font-family:var(--mono);font-size:.85em}
 </header>
 
 <nav class="index" aria-label="Sections">
-  <a href="#pick">01 Pick</a><a href="#send">02 Send</a><a href="#ask-phone">03 Phone asks</a><a href="#ask-pc">04 Computer asks</a><a href="#decide">Decisions</a>
+  <a href="#pick">01 Pick</a><a href="#pick2">01+ Mix</a><a href="#send">02 Send</a><a href="#ask-phone">03 Phone asks</a><a href="#ask-pc">04 Computer asks</a><a href="#decide">Decisions</a>
   <span class="sp"></span>
   <span class="label tally" id="tally">Picked <b>0</b> / 4</span>
 </nav>
@@ -473,6 +498,46 @@ code{font-family:var(--mono);font-size:.85em}
       <div class="vh label"><span><b>C</b>Counter</span><button class="pickbtn">Pick</button></div>
       <div class="device"><div class="sbar"><span>12:04</span><span>5G · 82%</span></div><div class="app"></div></div>
       <p class="vnote"><b>The most Nothing-like.</b> The count is the hero and the grid is the review. The trade-off is one extra tap to reach the pickers.</p>
+      <div class="ctrls"><button class="chip" data-act="reset">Reset</button></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 01+ MIX ============ -->
+<section class="sec" id="pick2">
+  <div class="notes">
+    <div>
+      <div class="num">01+</div>
+      <h2>Tray and Counter, mixed</h2>
+      <p class="lede">Round two of Pick, after you liked A and C. Every mix keeps A's Photos and Files one tap away, so there's no + menu, and keeps C's count as the hero. They differ in where the count lives and how you review what you've picked.</p>
+    </div>
+    <div>
+      <ul class="pc">
+        <li class="plus"><span><b>D</b> is the straight merge: C's counter on top, A's sources as a slim pair, and C's tap-to-remove grid below.</span></li>
+        <li class="plus"><span><b>E</b> makes the source tiles the counters. Photos and Files each count their own, and A's strip holds the selection.</span></li>
+        <li class="plus"><span><b>F</b> stacks picks beside the count like prints on a desk. Tap the pile to review them in C's grid.</span></li>
+        <li class="q"><span>All three keep the Send pill that fills as it sends, and lead into 02 Ledger.</span></li>
+      </ul>
+      <p class="try">Add a few of each, remove one, open F's pile, then Send.</p>
+    </div>
+  </div>
+  <div class="phones">
+    <div class="ph" data-sel="D" data-g="pick" data-v="D">
+      <div class="vh label"><span><b>D</b>Grid</span><button class="pickbtn">Pick</button></div>
+      <div class="device"><div class="sbar"><span>12:04</span><span>5G · 82%</span></div><div class="app"></div></div>
+      <p class="vnote"><b>Everything on one screen.</b> Count, sources and grid together. A big batch makes the page long, so History moves behind the header icon.</p>
+      <div class="ctrls"><button class="chip" data-act="reset">Reset</button></div>
+    </div>
+    <div class="ph" data-sel="E" data-g="pick" data-v="E">
+      <div class="vh label"><span><b>E</b>Split</span><button class="pickbtn">Pick</button></div>
+      <div class="device"><div class="sbar"><span>12:04</span><span>5G · 82%</span></div><div class="app"></div></div>
+      <p class="vnote"><b>The count says what kind.</b> Mixed batches read at a glance, and the tile you tapped bumps. The total moves into the Send pill.</p>
+      <div class="ctrls"><button class="chip" data-act="reset">Reset</button></div>
+    </div>
+    <div class="ph" data-sel="F" data-g="pick" data-v="F">
+      <div class="vh label"><span><b>F</b>Pile</span><button class="pickbtn">Pick</button></div>
+      <div class="device"><div class="sbar"><span>12:04</span><span>5G · 82%</span></div><div class="app"></div></div>
+      <p class="vnote"><b>The most playful.</b> The page stays the same height however much you pick, so History stays in view. Reviewing costs one tap.</p>
       <div class="ctrls"><button class="chip" data-act="reset">Reset</button></div>
     </div>
   </div>
@@ -603,10 +668,10 @@ code{font-family:var(--mono);font-size:.85em}
   <span class="label">Decisions</span>
   <h2 class="big">What to choose, and my lean</h2>
   <div class="qs">
-    <div class="card"><h3>Pick: list or tray?</h3><p>Photos favour thumbnails and documents favour names. The share sheet covers "one file from another app", so this page mostly sees batches from the Photo Picker.</p><p class="lean">Lean B, with A's thumbnail strip used for the summary line when everything is a photo.</p></div>
-    <div class="card"><h3>Send: honest or signature?</h3><p>The Ledger is the safest at 500 files. The Dial is the most "ours", but it needs a list beside it to stay readable.</p><p class="lean">Lean A for the page and the Dial's ring for the home tile's progress, if you like it.</p></div>
-    <div class="card"><h3>Phone: how loud is an offer?</h3><p>The notification exists in every variant. The question is what the app adds when it's open.</p><p class="lean">Lean A. A sheet is unmissable without being a phone call, and it works over Remote and Media too.</p></div>
-    <div class="card"><h3>Computer: popup or corner?</h3><p>A popup steals focus mid-typing. A corner card doesn't, and it doubles as the auto-accept "arrived" toast.</p><p class="lean">Lean B for hyprKvm and C before it. A popup only for offers over 1 GB?</p></div>
+    <div class="card"><h3>Pick: which mix?</h3><p>You liked A and C, so 01+ mixes them. The share sheet covers "one file from another app", so this page mostly sees batches from the Photo Picker, often mixed with a document or two.</p><p class="lean">Lean E. No extra taps, the per-kind counts suit mixed batches, and it stays compact at 100 files.</p></div>
+    <div class="card"><h3>Send: honest or signature?</h3><p>The Ledger is the safest at 500 files. The Dial is the most "ours", but it needs a list beside it to stay readable.</p><p class="lean"><b>Picked A, Ledger.</b> Still open: borrow the Dial's ring for the home tile's progress?</p></div>
+    <div class="card"><h3>Phone: how loud is an offer?</h3><p>The notification exists in every variant. The question is what the app adds when it's open. Android only lets calls and alarms launch full-screen from the background, so the Takeover shows while HyprMobile is open, and the notification opens it otherwise.</p><p class="lean"><b>Picked B, Takeover.</b></p></div>
+    <div class="card"><h3>Computer: popup or corner?</h3><p>A popup steals focus mid-typing. A corner card doesn't, and it doubles as the auto-accept "arrived" toast.</p><p class="lean"><b>Picked A, Popup.</b> It opens floating without taking keyboard focus, so typing isn't interrupted. Until hyprKvm exists, C's notification stands in.</p></div>
     <div class="card"><h3>Previews in offers</h3><p>No thumbnails travel before acceptance, so offers show type tags. Adding small previews to the manifest is a protocol change and leaks content before consent.</p><p class="lean">Lean: keep it as drawn. Names and sizes are enough to decide.</p></div>
     <div class="card"><h3>After it's done</h3><p>Received photos land in the gallery and other files in Download/HyprMobile. "Open" opens one file; for a batch it opens the folder or Photos.</p><p class="lean">Lean: done state stays until dismissed, then moves to History.</p></div>
   </div>
@@ -731,8 +796,9 @@ function tick(r,sim){
 
 /* ---------- Picks ---------- */
 const GROUPS={pick:'Pick',send:'Send',askp:'Phone asks',askc:'Computer asks'};
-const NAMES={pick:{A:'Tray',B:'List',C:'Counter'},send:{A:'Ledger',B:'Dial',C:'Strip'},askp:{A:'Sheet',B:'Takeover',C:'Heads-up'},askc:{A:'Popup',B:'Corner card',C:'Notification'}};
-let picks={};try{picks=JSON.parse(localStorage.getItem('ft-picks')||'{}')||{}}catch{}
+const NAMES={pick:{A:'Tray',B:'List',C:'Counter',D:'Grid',E:'Split',F:'Pile'},send:{A:'Ledger',B:'Dial',C:'Strip'},askp:{A:'Sheet',B:'Takeover',C:'Heads-up'},askc:{A:'Popup',B:'Corner card',C:'Notification'}};
+/* Round 1 answers from the chat: Send A, Phone asks B, Computer asks A. */
+let picks={send:'A',askp:'B',askc:'A'};try{const v=localStorage.getItem('ft-picks');if(v)picks=JSON.parse(v)||picks}catch{}
 function drawPicks(){
   $$('[data-g]').forEach(el=>$('.pickbtn',el).classList.toggle('on',picks[el.dataset.g]===el.dataset.v));
   $('#picks').innerHTML=Object.entries(GROUPS).map(([g,n])=>`<div><dt>${n}</dt><dd class="${picks[g]?'':'none'}">${picks[g]||'–'}<small>${picks[g]?NAMES[g][picks[g]]:'not picked'}</small></dd></div>`).join('');
@@ -806,25 +872,82 @@ const SEL={
     </div>
     ${sendPill(sel,o,n?`Send ${n} to Tera`:'Send to Tera')}
   </div>`},
+
+  D:(sel,fresh,o)=>{const n=sel.length;let k=0;return `${head('Files · Tera',`<button class="rb" aria-label="History">${I.history}</button>`)}
+  <div class="body">
+    <section class="card hero dots ctr mini"><div class="ttl label" style="margin:0"><span>Selected</span><span>${n?fmtB(sum(sel)):'To Tera'}</span></div>
+      <b class="display big ${o.bump?'bump':''}">${pad2(n)}</b><span class="label">${n?kinds(sel):'Nothing yet'}</span></section>
+    <div class="srcs slim">
+      <button class="card src" data-act="add" data-w="photos" ${o.sending?'disabled':''}>${I.photo}<span><b>Photos</b></span></button>
+      <button class="card src" data-act="add" data-w="files" ${o.sending?'disabled':''}>${I.file}<span><b>Files</b></span></button>
+    </div>
+    ${n?`<div class="ttl label" style="margin:4px 2px 0"><span>Tap to take out</span>${o.sending?'':`<button class="lnk" data-act="clear">Clear</button>`}</div>
+    <div class="cgrid">${sel.map(f=>`<button class="gt ${fresh.has(f.id)?'in':''}" data-act="${o.sending?'':'rm'}" data-id="${f.id}" data-item="${f.id}" style="--d:${fresh.has(f.id)?(k++)*70:0}ms" aria-label="Remove ${esc(f.n)}">${th(f,'fill')}<i class="gck">${I.check}</i><span class="gn">${esc(f.n)}</span></button>`).join('')}</div>`
+    :`<div class="cgrid">${'<span class="gt ghost"></span>'.repeat(6)}</div>`}
+  </div>
+  <div class="dockb">${sendPill(sel,o,n?`Send ${n} to Tera`:'Send to Tera')}</div>`},
+
+  E:(sel,fresh,o)=>{const n=sel.length;let k=0;
+    const ph=sel.filter(f=>f.k),fl=sel.filter(f=>!f.k);
+    const tile=(w,icon,label,l,hint)=>`<button class="card src cnt" data-act="add" data-w="${w}" ${o.sending?'disabled':''}><span class="srct">${icon}<span class="label">${l.length?fmtB(sum(l)):hint}</span></span><b class="display ${l.length?'':'z'} ${o.bumpW===w?'bmp':''}">${pad2(l.length)}</b><span class="srcl"><b>${label}</b>${I.plus}</span></button>`;
+    return `${head('Files · Tera',`<button class="rb" aria-label="History">${I.history}</button>`)}
+  <div class="body">
+    <div class="srcs">${tile('photos',I.photo,'Photos',ph,'Photo picker')}${tile('files',I.file,'Files',fl,'Any app')}</div>
+    <section class="card">
+      <div class="ttl label"><span>Selection</span>${n&&!o.sending?`<button class="lnk" data-act="clear">Clear</button>`:''}</div>
+      ${n?`<div class="tstrip">${sel.map(f=>`<div class="tt ${fresh.has(f.id)?'in':''}" data-item="${f.id}" style="--d:${fresh.has(f.id)?(k++)*70:0}ms">${th(f,'lg')}${o.sending?'':`<button class="xb" data-act="rm" data-id="${f.id}" aria-label="Remove">${I.x}</button>`}</div>`).join('')}</div>`
+      :`<div class="emptyt"><span class="label">Nothing picked</span><p class="muted">Tap a tile to add. Each one counts its own.</p></div>`}
+    </section>
+    ${HIST}
+  </div>
+  <div class="dockb">${sendPill(sel,o,n?`Send ${n} · ${fmtB(sum(sel))}`:'Send to Tera')}</div>`},
+
+  F:(sel,fresh,o)=>{const n=sel.length;let k=0;
+    const P=[[12,12,11],[-10,8,-9],[7,4,6],[0,0,-3]],top=sel.slice(-4);
+    const pile=n?top.map((f,i)=>{const [x,y,r]=P[4-top.length+i];return `<span class="pl ${fresh.has(f.id)?'drop':''}" data-item="${f.id}" style="--x:${x}px;--y:${y}px;--r:${r}deg;--d:${fresh.has(f.id)?(k++)*90:0}ms">${th(f,'fill')}</span>`}).join('')
+      :P.slice(1).map(([x,y,r])=>`<span class="pl empty" style="--x:${x}px;--y:${y}px;--r:${r}deg"></span>`).join('');
+    k=0;
+    const grid=sel.map(f=>`<button class="gt ${o.reviewNew?'in':''}" data-act="rm" data-id="${f.id}" data-item="${f.id}" style="--d:${o.reviewNew?(k++)*40:0}ms" aria-label="Remove ${esc(f.n)}">${th(f,'fill')}<i class="gck">${I.check}</i><span class="gn">${esc(f.n)}</span></button>`).join('');
+    const na=o.reviewNew?'':' style="animation:none"';
+    return `${head('Files · Tera',`<button class="rb" aria-label="History">${I.history}</button>`)}
+  <div class="body">
+    <section class="card hero dots pilehero"><div><span class="label">Selected</span><b class="display big ${o.bump?'bmp':''}">${pad2(n)}</b><span class="label">${n?kinds(sel)+' · '+fmtB(sum(sel)):'Nothing yet'}</span>
+      ${n&&!o.sending?`<button class="lnk" data-act="review" style="margin-top:10px">Review</button>`:''}</div>
+      <button class="pile" data-act="${n&&!o.sending?'review':''}" ${n&&!o.sending?'':'disabled'} aria-label="Review selection">${pile}</button></section>
+    <div class="srcs">
+      <button class="card src" data-act="add" data-w="photos" ${o.sending?'disabled':''}>${I.photo}<span><b>Photos</b><span class="label">Photo picker</span></span></button>
+      <button class="card src" data-act="add" data-w="files" ${o.sending?'disabled':''}>${I.file}<span><b>Files</b><span class="label">Any app</span></span></button>
+    </div>
+    ${HIST}
+  </div>
+  <div class="dockb">${sendPill(sel,o,n?`Send ${n} to Tera`:'Send to Tera')}</div>
+  ${o.review&&n?`<div class="scrim2" data-act="review"${na}></div><div class="sheet rsheet"${na}><div class="grab"></div>
+    <div class="ttl label"><span>${n} selected · ${fmtB(sum(sel))}</span><button class="lnk" data-act="clear">Clear</button></div>
+    <div class="oscroll"><div class="cgrid">${grid}</div></div>
+    <p class="muted">Tap a tile to take it out.</p>
+    <button class="pill wide" data-act="review">Done</button></div>`:''}`},
 };
 function selVariant(root,kind){
-  const app=$('.app',root);let sel=[],pi=0,di=0,fresh=new Set(),sending=false,fabOpen=false,wasEmpty=false,bump=false;
-  const draw=()=>{app.innerHTML=SEL[kind](sel,fresh,{sending,fabOpen,wasEmpty,bump});fresh.clear();wasEmpty=false;bump=false};
-  const seed=()=>{sel=[];pi=0;di=0;sending=false;fabOpen=false;for(let i=0;i<2;i++)sel.push({...PHOTOS[pi++],id:uid()});sel.push({...DOCS[di++],id:uid()})};
+  const app=$('.app',root);let sel=[],pi=0,di=0,fresh=new Set(),sending=false,fabOpen=false,wasEmpty=false,bump=false,bumpW='',review=false,reviewNew=false;
+  const draw=()=>{if(!sel.length)review=false;app.innerHTML=SEL[kind](sel,fresh,{sending,fabOpen,wasEmpty,bump,bumpW,review,reviewNew});fresh.clear();wasEmpty=false;bump=false;bumpW='';reviewNew=false};
+  const seed=()=>{sel=[];pi=0;di=0;sending=false;fabOpen=false;review=false;for(let i=0;i<2;i++)sel.push({...PHOTOS[pi++],id:uid()});sel.push({...DOCS[di++],id:uid()})};
   function add(w){
-    wasEmpty=!sel.length;bump=true;
-    const n=w==='photos'?3:1;
-    for(let i=0;i<n;i++){const f=w==='photos'?PHOTOS[pi++%PHOTOS.length]:DOCS[di++%DOCS.length];const it={...f,id:uid()};sel.push(it);fresh.add(it.id)}
+    wasEmpty=!sel.length;bump=true;bumpW=w;
+    const n=w==='photos'?3:1;let lastId;
+    for(let i=0;i<n;i++){const f=w==='photos'?PHOTOS[pi++%PHOTOS.length]:DOCS[di++%DOCS.length];const it={...f,id:uid()};sel.push(it);fresh.add(it.id);lastId=it.id}
     fabOpen=false;draw();
     const strip=$('.tstrip',app);if(strip)strip.scrollTo({left:strip.scrollWidth,behavior:RM?'auto':'smooth'});
-    const body=$('.body',app);if(kind!=='A'&&body)body.scrollTo({top:body.scrollHeight,behavior:RM?'auto':'smooth'});
+    const body=$('.body',app);if(!body)return;
+    if(kind==='B'||kind==='C')body.scrollTo({top:body.scrollHeight,behavior:RM?'auto':'smooth'});
+    else if(kind==='D'){const it=app.querySelector(`[data-item="${lastId}"]`);if(it){const d=it.getBoundingClientRect().bottom-body.getBoundingClientRect().bottom+96;if(d>0)body.scrollBy({top:d,behavior:RM?'auto':'smooth'})}}
   }
   function remove(id){
-    const el=app.querySelector(`[data-item="${id}"]`);if(el)el.classList.add('out');
-    setTimeout(()=>{sel=sel.filter(x=>x.id!==id);bump=true;draw()},RM?0:190);
+    app.querySelectorAll(`[data-item="${id}"]`).forEach(el=>el.classList.add('out'));
+    const f=sel.find(x=>x.id===id);
+    setTimeout(()=>{sel=sel.filter(x=>x.id!==id);bump=true;bumpW=f&&f.k?'photos':'files';draw()},RM?0:190);
   }
   function send(){
-    if(!sel.length||sending)return;sending=true;fabOpen=false;draw();
+    if(!sel.length||sending)return;sending=true;fabOpen=false;review=false;draw();
     const sim=new Sim(sel,3.5);
     const fn=dt=>{if(!root._vis)return;sim.step(dt);const p=sim.got/sim.total;const pb=$('.sendp',app);
       if(pb){pb.style.setProperty('--p',(p*100)+'%');$('.ptxt',pb).innerHTML=sim.done?`${I.check} Sent to Tera`:'Sending '+Math.floor(p*100)+'%';if(sim.done)pb.classList.add('drawn')}
@@ -833,7 +956,7 @@ function selVariant(root,kind){
   }
   app.addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(!b||!b.dataset.act)return;const a=b.dataset.act;
     if(a==='add')add(b.dataset.w);else if(a==='rm')remove(b.dataset.id);else if(a==='clear'){sel=[];draw()}
-    else if(a==='fab'){fabOpen=!fabOpen;draw()}else if(a==='send')send()});
+    else if(a==='fab'){fabOpen=!fabOpen;draw()}else if(a==='review'){review=!review&&sel.length>0;reviewNew=review;draw()}else if(a==='send')send()});
   $('[data-act="reset"]',root).addEventListener('click',()=>{seed();draw()});
   io.observe(root);seed();draw();
 }
