@@ -31,6 +31,31 @@ export interface PhoneState {
   viewing: boolean;
   /** ...and controlling it with touch. */
   controlling: boolean;
+  /** May send and receive files. */
+  files: boolean;
+}
+
+export type TransferAction = 'accept' | 'decline' | 'cancel';
+
+/** A file transfer with a phone. Files go in order, so a file's progress
+ *  follows from `sizes` and `done_bytes`. */
+export interface FileTransfer {
+  id: string;
+  /** The phone's fingerprint. */
+  phone: string;
+  phone_name: string;
+  /** From the phone to this computer. */
+  incoming: boolean;
+  /** "waiting for you", "receiving", "saved to …", "waiting for the phone",
+   *  "offered to the phone", "sending", "sent", "declined", "cancelled" or
+   *  "failed: <why>". */
+  state: string;
+  files: string[];
+  sizes: number[];
+  done_bytes: number;
+  total_bytes: number;
+  /** Where an incoming transfer's files are saved. */
+  folder: string | null;
 }
 
 export interface Snapshot {
@@ -80,6 +105,7 @@ export interface UiState {
   connection: Connection;
   snapshot: Snapshot | null;
   offline_config: string | null;
+  transfers: FileTransfer[];
 }
 
 export type PeerPosition = 'left' | 'right' | 'top' | 'bottom';
@@ -106,6 +132,10 @@ export interface SettingsDraft {
   audio_play_local: boolean;
   jitter_target_ms: number;
   notifications: NotificationConfig;
+  /** Where files from phones are saved; empty for Downloads/hyprKvm. */
+  files_download_dir: string;
+  /** Ask before saving files from phones. */
+  files_ask: boolean;
 }
 
 export interface SettingsView {

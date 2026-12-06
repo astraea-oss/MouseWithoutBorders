@@ -3545,13 +3545,17 @@ async fn start_phone_sessions(
     };
     phones.set_media_hub(media_hub::MediaHub::new(art_fetcher));
     if config.files.enabled {
-        phones.set_files_hub(files_hub::FilesHub::new(
-            files_hub::FilesSettings::from_config(
-                &config.files,
-                &config.device_name,
-                &edge_common::default_state_dir(),
-            ),
+        let hub = files_hub::FilesHub::new(files_hub::FilesSettings::from_config(
+            &config.files,
+            &config.device_name,
+            &edge_common::default_state_dir(),
         ));
+        // A phone's offer that waits for an answer opens hyprKvm's popup.
+        let (ui_config, ui_log) = (config_path.to_path_buf(), log_path.to_path_buf());
+        hub.on_ask(Arc::new(move || {
+            open_hyprkvm("files", &ui_config, &ui_log);
+        }));
+        phones.set_files_hub(hub);
     }
     if notifications.hub.is_some()
         && let Some(shell) = notification_setup::detect_shell()

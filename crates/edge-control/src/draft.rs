@@ -42,6 +42,13 @@ pub struct SettingsDraft {
     pub audio_play_local: bool,
     pub jitter_target_ms: u32,
     pub notifications: NotificationConfig,
+    /// Where files from phones are saved; empty for the default
+    /// (Downloads/hyprKvm).
+    #[serde(default)]
+    pub files_download_dir: String,
+    /// Ask before saving files from phones.
+    #[serde(default)]
+    pub files_ask: bool,
 }
 
 /// Why a draft can't be saved, tied to the field a UI should mark.
@@ -85,6 +92,8 @@ impl SettingsDraft {
             audio_play_local: config.audio.local_playback == AudioLocalPlayback::Mirror,
             jitter_target_ms: config.audio.jitter_target_ms,
             notifications: config.notifications.clone(),
+            files_download_dir: config.files.download_dir.clone(),
+            files_ask: !config.files.auto_accept_phones,
         }
     }
 
@@ -110,6 +119,9 @@ impl SettingsDraft {
         };
         config.audio.jitter_target_ms = self.jitter_target_ms;
         config.notifications = self.notifications.clone();
+        validate_download_dir(&self.files_download_dir)?;
+        config.files.download_dir = self.files_download_dir.trim().to_string();
+        config.files.auto_accept_phones = !self.files_ask;
         let host = self.peer_host.trim();
         if connector_only || !host.is_empty() {
             validate_host(host)?;
@@ -179,8 +191,24 @@ impl SettingsDraft {
         {
             push("notifications", &error);
         }
+        if let Err(error) = validate_download_dir(&self.files_download_dir) {
+            push("files_download_dir", &error);
+        }
         errors
     }
+}
+
+/// A save folder must be absolute (or start with `~/`); empty is the default.
+pub fn validate_download_dir(dir: &str) -> Result<()> {
+    let dir = dir.trim();
+    anyhow::ensure!(
+        dir.is_empty()
+            || dir == "~"
+            || dir.starts_with("~/")
+            || std::path::Path::new(dir).is_absolute(),
+        "the save folder must be a full path, like ~/Downloads/hyprKvm"
+    );
+    Ok(())
 }
 
 /// Notification enrollment has to name paired computers and keep history
@@ -241,6 +269,31 @@ mod tests {
             .map(|error| error.field)
             .collect();
         assert_eq!(fields, ["device_name", "port", "jitter_target_ms"]);
+        assert!(draft.apply(&config, false).is_err());
+    }
+
+    #[test]
+    fn file_settings_reach_the_config() {
+        let config = AppConfig::receiver_default();
+        let mut draft = SettingsDraft::from_config(&config);
+        assert!(
+            !draft.files_ask,
+            "phones are accepted without asking by default"
+        );
+        draft.files_download_dir = "~/Phone".into();
+        draft.files_ask = true;
+        let applied = draft.apply(&config, false).unwrap();
+        assert_eq!(applied.files.download_dir, "~/Phone");
+        assert!(!applied.files.auto_accept_phones);
+        assert_eq!(SettingsDraft::from_config(&applied), draft);
+
+        draft.files_download_dir = "Downloads/relative".into();
+        assert!(
+            draft
+                .validate(false, &config.notifications, None)
+                .iter()
+                .any(|error| error.field == "files_download_dir")
+        );
         assert!(draft.apply(&config, false).is_err());
     }
 

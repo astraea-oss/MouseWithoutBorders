@@ -39,6 +39,8 @@ pub(crate) struct PhoneFiles {
     sender: Option<Sender>,
     /// For "Received 3 files from Pixel".
     saved: u32,
+    /// The hub's mode the receiver was last configured with.
+    mode: edge_protocol::FilesMode,
 }
 
 /// Runs disk work without stalling other tasks on this runtime thread.
@@ -67,6 +69,7 @@ impl PhoneFiles {
             receiver,
             sender: None,
             saved: 0,
+            mode: settings.mode,
         };
         let mut out = Outgoing::default();
         out.control.push(Frame::Phone(PhoneEvent::FilesInfo {
@@ -95,8 +98,19 @@ impl PhoneFiles {
         frames
     }
 
+    /// Follows a change to auto-accept made while running.
+    fn sync_mode(&mut self) {
+        let mode = self.hub.mode();
+        if mode != self.mode {
+            self.mode = mode;
+            let limits = self.hub.settings().limits;
+            self.receiver.set_config(Config { limits, mode });
+        }
+    }
+
     /// A file frame from the phone.
     pub async fn handle(&mut self, event: PhoneEvent) -> Outgoing {
+        self.sync_mode();
         let now = unix_ms();
         let for_sender = match &event {
             PhoneEvent::FileDecision { transfer_id, .. }
@@ -196,13 +210,15 @@ impl PhoneFiles {
                     incoming: true,
                     state: "waiting for you".into(),
                     files: files.iter().map(|(name, _)| name.clone()).collect(),
+                    sizes: files.iter().map(|(_, size)| *size).collect(),
                     done_bytes: 0,
                     total_bytes,
                 });
+                self.hub.asking();
                 notify(
                     &format!("{} wants to send {} file(s)", self.phone_name, files.len()),
                     &format!(
-                        "Run `edge-receiver-linux transfer-accept {}` (or transfer-decline).",
+                        "Answer in hyprKvm, or run `edge-receiver-linux transfer-accept {}` (or transfer-decline).",
                         short(transfer_id)
                     ),
                 )
@@ -210,8 +226,8 @@ impl PhoneFiles {
             }
             receiver::Update::Accepted {
                 transfer_id,
+                files,
                 total_bytes,
-                ..
             } => {
                 self.saved = 0;
                 let exists = self.hub.list().iter().any(|view| view.id == transfer_id);
@@ -225,7 +241,8 @@ impl PhoneFiles {
                         phone_name: self.phone_name.clone(),
                         incoming: true,
                         state: "receiving".into(),
-                        files: Vec::new(),
+                        files: files.iter().map(|(name, _)| name.clone()).collect(),
+                        sizes: files.iter().map(|(_, size)| *size).collect(),
                         done_bytes: 0,
                         total_bytes,
                     });
@@ -239,11 +256,19 @@ impl PhoneFiles {
                 .hub
                 .modify(transfer_id, |view| view.done_bytes = received),
             receiver::Update::Saved {
-                transfer_id, name, ..
+                transfer_id,
+                index,
+                name,
+                ..
             } => {
                 self.saved += 1;
+                // The name it was saved under, which may differ from the
+                // offered one when that was taken.
                 self.hub.modify(transfer_id, |view| {
-                    if !view.files.contains(&name) {
+                    let index = index as usize;
+                    if index < view.files.len() {
+                        view.files[index] = name;
+                    } else if !view.files.contains(&name) {
                         view.files.push(name);
                     }
                 });
@@ -301,6 +326,7 @@ impl PhoneFiles {
 
     /// Timeouts and probes; call about once a second.
     pub async fn tick(&mut self) -> Outgoing {
+        self.sync_mode();
         let now = unix_ms();
         let mut out = Outgoing::default();
         let results = blocking(|| self.receiver.tick(now));

@@ -85,3 +85,5 @@ html, body { height: 100%; overflow: hidden; }
 .over .box { display: grid; justify-items: center; gap: 12px; text-align: center; max-width: 380px; }
 .over .display { font-size: 40px; }
 .over p { margin: 0; color: var(--grey); font-size: 13px; }
+.r .folder { flex: 1; min-width: 0; font: 12px var(--mono); color: var(--white); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.r .folder.bad { color: var(--red); }

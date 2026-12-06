@@ -414,6 +414,9 @@ pub(crate) enum PhoneRequest {
     Transfers {
         reply: oneshot::Sender<Vec<TransferView>>,
     },
+    /// Accept files from phones without asking, from now on (the caller
+    /// saves the setting).
+    SetFilesAutoAccept { enabled: bool },
     /// `transfer-accept`, `-decline`, `-cancel`, by id prefix.
     TransferAction {
         id: String,
@@ -989,6 +992,11 @@ impl PhoneSessions {
             } => {
                 let result = self.send_files(&device, &paths, pins);
                 reply.send(result).ok();
+            }
+            PhoneRequest::SetFilesAutoAccept { enabled } => {
+                if let Some(hub) = &self.files_hub {
+                    hub.set_auto_accept(enabled);
+                }
             }
             PhoneRequest::Transfers { reply } => {
                 let list = self

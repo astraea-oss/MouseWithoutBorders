@@ -5,7 +5,10 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::UNIX_EPOCH,
 };
 
@@ -67,6 +70,8 @@ pub(crate) struct TransferView {
     pub incoming: bool,
     pub state: String,
     pub files: Vec<String>,
+    /// Each file's size, in order (files go in order).
+    pub sizes: Vec<u64>,
     pub done_bytes: u64,
     pub total_bytes: u64,
 }
@@ -82,8 +87,15 @@ pub(crate) struct FilesHub {
     inner: Arc<Inner>,
 }
 
+/// Called when a phone's offer waits for an answer (to show the popup).
+pub(crate) type OnAsk = Arc<dyn Fn() + Send + Sync>;
+
 struct Inner {
     settings: FilesSettings,
+    /// Accept from phones without asking; starts from the settings and can
+    /// change while running.
+    auto_accept: AtomicBool,
+    on_ask: Mutex<Option<OnAsk>>,
     /// Sends waiting for (or being retried on) each phone, by key.
     outgoing: Mutex<HashMap<String, VecDeque<Sender>>>,
     transfers: Mutex<BTreeMap<[u8; 16], (u64, TransferView)>>,
@@ -94,6 +106,8 @@ impl FilesHub {
     pub fn new(settings: FilesSettings) -> Self {
         Self {
             inner: Arc::new(Inner {
+                auto_accept: AtomicBool::new(settings.mode == FilesMode::AutoAccept),
+                on_ask: Mutex::new(None),
                 settings,
                 outgoing: Mutex::default(),
                 transfers: Mutex::default(),
@@ -106,6 +120,32 @@ impl FilesHub {
         &self.inner.settings
     }
 
+    /// Ask, or accept without asking, as of now.
+    pub fn mode(&self) -> FilesMode {
+        if self.inner.auto_accept.load(Ordering::Relaxed) {
+            FilesMode::AutoAccept
+        } else {
+            FilesMode::Ask
+        }
+    }
+
+    /// Takes effect for the next offer on every session.
+    pub fn set_auto_accept(&self, enabled: bool) {
+        self.inner.auto_accept.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn on_ask(&self, hook: OnAsk) {
+        *self.inner.on_ask.lock().expect("on_ask") = Some(hook);
+    }
+
+    /// An offer is waiting for the person.
+    pub fn asking(&self) {
+        let hook = self.inner.on_ask.lock().expect("on_ask").clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// Queues files for a phone; a running session picks them up.
     pub fn queue_send(&self, phone: &str, phone_name: &str, paths: &[PathBuf]) -> Result<[u8; 16]> {
         anyhow::ensure!(!paths.is_empty(), "no files to send");
@@ -115,6 +155,7 @@ impl FilesHub {
         }
         let id = edge_files::new_transfer_id();
         let names: Vec<String> = files.iter().map(|file| file.entry.name.clone()).collect();
+        let sizes: Vec<u64> = files.iter().map(|file| file.entry.size).collect();
         let total = files.iter().map(|file| file.entry.size).sum();
         let sender = Sender::new(id, files, unix_ms());
         self.inner
@@ -131,6 +172,7 @@ impl FilesHub {
             incoming: false,
             state: "waiting for the phone".into(),
             files: names,
+            sizes,
             done_bytes: 0,
             total_bytes: total,
         });

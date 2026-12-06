@@ -15,6 +15,7 @@ through the explicit commands in `src-tauri/src/commands.rs`.
 | --- | --- |
 | Home (status, tiles, Arrangement, Sharing, Devices, Notifications, This computer, Advanced) | Working on Linux against the new backend |
 | Add a phone popup | Working on Linux; floats by itself; closing it withdraws the code |
+| Files | Settings → Files from phones (save folder via the portal's chooser, ask first); Send files on a phone card with inline progress; the Files popup opens by itself when a phone's offer waits (`--route files`) |
 | Confirm computer popup | Not yet: computer pairing still confirms in the egui window (M3) |
 | View | Shown as unavailable; not started (M4/M5) |
 | Windows | Builds, but the Windows backend has no control endpoint yet, so the UI reports it as not running |

@@ -812,3 +812,22 @@ M2, the phone experience (HyprMobile, 2026-12-06):
   process is killed.
 - **Noted, not changed:** a cancelled send leaves the computer's partial in
   `.hyprkvm-partial` for a resume until it expires (engine behaviour from M1).
+
+Computer side in hyprKvm (2026-12-06, ahead of M3/M6 at the user's request):
+
+- **Protocol.** `edge-control` adds `Transfers`, `SendFilesToPhone`,
+  `TransferAction`, `SetFilesAutoAccept`, an `Event::Transfers` push (the
+  receiver polls its hub every 400 ms for subscribed clients and sends the
+  list when it changes), `PhoneState.files`, and `files_download_dir` /
+  `files_ask` in the settings draft.
+- **Settings → Files from phones.** Save folder (Browse… opens the portal's
+  folder chooser from Rust; the page never handles paths) and Ask first.
+  Saving restarts the backend, like any settings change.
+- **Send files** on a phone card (the portal's file chooser), with the
+  transfer's progress, Cancel and the outcome under the card.
+- **The Files popup** (design 04 A) opens by itself when a phone's offer waits
+  in ask mode (`hyprkvm --route files`, via the receiver's `on_ask` hook):
+  Accept, Decline, "Don't ask again" (applied live without a restart), the
+  2-minute countdown, then per-file progress and Open / Show in folder. It
+  floats and doesn't take focus. The egui save-folder field from M3 is no
+  longer needed.

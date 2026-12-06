@@ -898,6 +898,7 @@ impl ReceiverTray {
                     accepts_audio: phone.accepts_audio_invite,
                     viewing: phone.view.is_some(),
                     controlling: phone.view == Some(true),
+                    files: phone.grants.iter().any(|grant| grant == "files"),
                 })
                 .collect(),
             last_error: self.last_error.clone(),

@@ -115,8 +115,58 @@ pub enum Request {
     StopPhoneView {
         fingerprint: String,
     },
+    /// Reply [`Reply::Transfers`]: recent file transfers with phones.
+    Transfers,
+    /// Queue files the user picked for a phone (by fingerprint). It starts
+    /// once the phone is connected. Reply [`Reply::Message`].
+    SendFilesToPhone {
+        fingerprint: String,
+        paths: Vec<PathBuf>,
+    },
+    /// Accept, decline or cancel a transfer by its id.
+    TransferAction {
+        id: String,
+        action: TransferAction,
+    },
+    /// Accept files from phones without asking (persisted, applied now).
+    SetFilesAutoAccept {
+        enabled: bool,
+    },
     /// Stop the backend.
     Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferAction {
+    Accept,
+    Decline,
+    Cancel,
+}
+
+/// A file transfer with a phone, as the UI shows it. Files go in order, so a
+/// file's progress follows from `sizes` and `done_bytes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTransfer {
+    /// Hex.
+    pub id: String,
+    /// The phone's key fingerprint.
+    pub phone: String,
+    pub phone_name: String,
+    /// From the phone to this computer.
+    pub incoming: bool,
+    /// "waiting for you", "receiving", "saved to …", "waiting for the phone",
+    /// "offered to the phone", "sending", "sent", "declined", "cancelled" or
+    /// "failed: <why>".
+    pub state: String,
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub sizes: Vec<u64>,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    /// Where an incoming transfer's files are saved.
+    #[serde(default)]
+    pub folder: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +243,9 @@ pub enum Reply {
     Diagnostics {
         report: String,
     },
+    Transfers {
+        transfers: Vec<FileTransfer>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -249,6 +302,10 @@ impl ControlError {
 pub enum Event {
     Snapshot(Box<Snapshot>),
     PhonePairing(PhonePairingUpdate),
+    /// Recent file transfers changed (newest first), sent whole.
+    Transfers {
+        transfers: Vec<FileTransfer>,
+    },
     /// The backend is about to stop or restart; the UI should reconnect.
     Stopping {
         restarting: bool,
@@ -365,6 +422,9 @@ pub struct PhoneState {
     /// ...and controlling it with touch.
     #[serde(default)]
     pub controlling: bool,
+    /// May send and receive files.
+    #[serde(default)]
+    pub files: bool,
 }
 
 /// What this backend can do, so a UI shows unavailable controls as such

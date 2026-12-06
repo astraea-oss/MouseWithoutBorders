@@ -21,7 +21,7 @@
 
   /** Back, Esc, mouse back and Alt+Left all go home from a sub-screen. */
   function back(event: Event) {
-    if (page.url.pathname === '/' || page.url.pathname === '/pair-phone') return;
+    if (page.url.pathname === '/' || page.url.pathname === '/pair-phone' || page.url.pathname === '/files') return;
     event.preventDefault();
     goto('/');
   }
