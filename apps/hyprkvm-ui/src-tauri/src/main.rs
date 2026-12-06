@@ -69,6 +69,12 @@ fn main() {
             commands::open_phone_pairing,
             commands::send_clipboard_to_phone,
             commands::stop_phone_view,
+            commands::send_files_to_phone,
+            commands::choose_download_folder,
+            commands::transfer_action,
+            commands::set_files_auto_accept,
+            commands::open_received,
+            commands::close_files_popup,
         ])
         .setup(move |app| {
             let backend = backend::Backend::new(app.handle().clone(), expected);

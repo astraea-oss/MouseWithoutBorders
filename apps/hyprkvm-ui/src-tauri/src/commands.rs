@@ -11,6 +11,7 @@ use edge_control::{
     SettingsDraft,
     protocol::{
         AudioTarget, Controller, ErrorKind, PhonePairingOffer, Reply, Request, SettingsView,
+        TransferAction,
     },
 };
 use serde::Serialize;
@@ -270,6 +271,102 @@ pub async fn send_clipboard_to_phone(
 #[tauri::command]
 pub async fn stop_phone_view(backend: State<'_, Arc<Backend>>, fingerprint: String) -> Result<()> {
     done(&backend, Request::StopPhoneView { fingerprint }).await
+}
+
+/// Picks files with the desktop's chooser and queues them for a phone.
+/// Returns what happened, or `None` if the chooser was cancelled.
+#[tauri::command]
+pub async fn send_files_to_phone(
+    backend: State<'_, Arc<Backend>>,
+    window: tauri::WebviewWindow,
+    fingerprint: String,
+    name: String,
+) -> Result<Option<String>> {
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title(format!("Send to {name}"))
+        .set_parent(&window)
+        .pick_files()
+        .await;
+    let Some(picked) = picked else {
+        return Ok(None);
+    };
+    let paths = picked
+        .into_iter()
+        .map(|file| file.path().to_path_buf())
+        .collect();
+    match backend
+        .request(Request::SendFilesToPhone { fingerprint, paths })
+        .await?
+    {
+        Reply::Message { text } => Ok(Some(text)),
+        other => Err(unexpected(other)),
+    }
+}
+
+/// Chooses the folder files from phones are saved in; the page puts it in
+/// the settings draft, which the backend validates on Save. `None` if
+/// cancelled.
+#[tauri::command]
+pub async fn choose_download_folder(window: tauri::WebviewWindow) -> Result<Option<String>> {
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title("Save files from phones in")
+        .set_parent(&window)
+        .pick_folder()
+        .await;
+    Ok(picked.map(|folder| folder.path().display().to_string()))
+}
+
+#[tauri::command]
+pub async fn transfer_action(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+    action: TransferAction,
+) -> Result<()> {
+    done(&backend, Request::TransferAction { id, action }).await
+}
+
+/// Accept files from phones without asking; applies at once, no restart.
+#[tauri::command]
+pub async fn set_files_auto_accept(backend: State<'_, Arc<Backend>>, enabled: bool) -> Result<()> {
+    done(&backend, Request::SetFilesAutoAccept { enabled }).await
+}
+
+/// Opens a received file (by its index in the transfer), or with no index
+/// the folder it was saved in. Paths come from the backend's report, never
+/// from the page.
+#[tauri::command]
+pub async fn open_received(
+    backend: State<'_, Arc<Backend>>,
+    id: String,
+    index: Option<usize>,
+) -> Result<()> {
+    let transfer = backend
+        .transfer(&id)
+        .ok_or_else(|| UiError::new(ErrorKind::NotFound, "that transfer is gone"))?;
+    let folder = transfer
+        .folder
+        .filter(|_| transfer.incoming)
+        .ok_or_else(|| UiError::new(ErrorKind::NotFound, "nothing was saved here"))?;
+    let path = match index {
+        Some(index) => {
+            let name = transfer
+                .files
+                .get(index)
+                .ok_or_else(|| UiError::new(ErrorKind::NotFound, "no such file"))?;
+            // Saved names are plain file names; never follow one elsewhere.
+            if name.contains('/') || name == ".." {
+                return Err(UiError::new(ErrorKind::Invalid, "unexpected file name"));
+            }
+            folder.join(name)
+        }
+        None => folder,
+    };
+    crate::launch::open_path(&path).map_err(|e| UiError::new(ErrorKind::Failed, format!("{e:#}")))
+}
+
+#[tauri::command]
+pub fn close_files_popup(app: tauri::AppHandle) {
+    crate::windows::close_files(&app);
 }
 
 #[tauri::command]

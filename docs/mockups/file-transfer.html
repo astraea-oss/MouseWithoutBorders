@@ -1,0 +1,1208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>File Transfer Concepts</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Doto:wght@700&family=Space+Grotesk:wght@400;500;600&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+<style>
+/* Tokens copied from HyprMobile app/src/lib/theme.css */
+:root{
+  --black:#000;--surface:#111;--surface-raised:#1b1b1b;--line:#262626;
+  --white:#fff;--grey:#8a8a8a;--grey-dim:#555;--red:#d71921;--soft:#cfcfcf;
+  --radius:24px;--radius-small:14px;
+  --display:"Doto",ui-monospace,monospace;
+  --mono:"Space Mono",ui-monospace,monospace;
+  --sans:"Space Grotesk",system-ui,sans-serif;
+  --hypr-a:#d81f53;--hypr-b:#ff3f9e;
+  --ease:cubic-bezier(.2,.8,.2,1);
+  color-scheme:dark;
+}
+[hidden]{display:none!important}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--black);color:var(--white);font:15px/1.4 var(--sans);-webkit-font-smoothing:antialiased;overflow-x:hidden}
+button{font:inherit;color:inherit;cursor:pointer;user-select:none}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid var(--red);outline-offset:2px}
+code{font-family:var(--mono);font-size:.85em}
+.label{font-family:var(--mono);font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--grey)}
+.display{font-family:var(--display);font-weight:700;text-transform:uppercase;line-height:.9;margin:0}
+.card{background:var(--surface);border-radius:var(--radius);padding:20px}
+.dots{background-color:var(--surface);background-image:radial-gradient(circle,#2a2a2a 1px,transparent 1.2px);background-size:14px 14px;background-position:7px 7px}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--grey-dim);flex:none}
+.dot.live{background:var(--red)}
+.dot.on{background:var(--white)}
+.dot.blink{background:var(--red);animation:blink 1.2s steps(2,jump-none) infinite}
+@keyframes blink{50%{opacity:.15}}
+.muted{color:var(--grey);font-size:13px;margin:0}
+
+/* ---------- Deck (same frame as hyprkvm-ui.html) ---------- */
+.deck{max-width:1240px;margin:0 auto;padding:48px 24px 96px}
+.intro{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:end;padding-bottom:40px}
+.intro>*{min-width:0}
+.intro h1{font-size:88px;letter-spacing:-.02em;margin-top:18px}
+.intro p{color:var(--grey);margin:16px 0 0;max-width:58ch}
+.rules{display:grid;padding:6px 20px}
+.rules div{display:grid;grid-template-columns:28px 1fr;gap:8px;padding:12px 0;border-top:1px solid var(--line);font-size:14px}
+.rules div:first-child{border-top:none}
+.rules b{font-weight:500}
+.rules span.n{font-family:var(--mono);font-size:11px;color:var(--grey);padding-top:2px}
+.rules p{margin:2px 0 0;color:var(--grey);font-size:13px}
+.index{position:sticky;top:0;z-index:40;display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:12px 0;background:linear-gradient(var(--black) 80%,transparent)}
+.index a{font-family:var(--mono);font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--grey);text-decoration:none;border:1px solid var(--line);border-radius:999px;padding:8px 14px}
+.index a:hover{color:var(--white);border-color:var(--grey-dim)}
+.index .sp{flex:1}
+.index .tally{font-size:10px}
+.index .tally b{color:var(--white);font-weight:400}
+.sec{padding:56px 0;border-top:1px solid var(--line);scroll-margin-top:56px}
+.notes{display:grid;grid-template-columns:1fr 1fr;gap:0 48px;margin-bottom:36px}
+.notes>*{min-width:0}
+.notes .num{font-family:var(--display);font-weight:700;font-size:56px;line-height:.9;color:var(--grey-dim)}
+.notes h2{font-size:32px;font-weight:500;margin:12px 0 8px;letter-spacing:-.01em}
+.notes .lede{color:var(--grey);margin:0 0 20px;max-width:56ch}
+.pc{list-style:none;padding:0;margin:0 0 20px;display:grid;gap:8px;font-size:14px}
+.pc li{display:grid;grid-template-columns:18px 1fr;color:var(--soft)}
+.pc li::before{font-family:var(--mono);color:var(--grey)}
+.pc .plus::before{content:"+"}
+.pc .q::before{content:"?";color:var(--white)}
+.pc .minus::before{content:"–";color:var(--red)}
+.try{font-family:var(--mono);font-size:12px;color:var(--grey);border-left:2px solid var(--red);padding-left:12px;margin:0}
+
+/* ---------- Variant frames ---------- */
+.phones{display:flex;gap:32px;flex-wrap:wrap;justify-content:center;align-items:flex-start}
+.ph{display:grid;gap:14px;width:360px;max-width:100%}
+.vh{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.vh b{color:var(--white);font-weight:400;font-family:var(--display);font-size:22px;letter-spacing:0;margin-right:6px;vertical-align:-3px}
+.pickbtn{font:10px var(--mono);letter-spacing:.1em;text-transform:uppercase;border:1px solid var(--line);background:transparent;color:var(--grey);border-radius:999px;padding:7px 12px;display:inline-flex;gap:6px;align-items:center;transition:background .15s,color .15s,border-color .15s}
+.pickbtn:hover{color:var(--white);border-color:var(--grey-dim)}
+.pickbtn.on{background:var(--white);color:var(--black);border-color:var(--white)}
+.pickbtn.on::before{content:"✓"}
+.vnote{margin:0;color:var(--grey);font-size:13px;min-height:3.9em}
+.vnote b{color:var(--soft);font-weight:500}
+.ctrls{display:flex;flex-wrap:wrap;gap:6px}
+.chip{font-family:var(--mono);font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--grey);border:1px solid var(--line);background:transparent;border-radius:999px;padding:7px 12px}
+.chip:hover{color:var(--white)}
+.chip.on{background:var(--white);color:var(--black);border-color:var(--white)}
+
+/* A phone: 360 dp wide, the app's own header and padding inside */
+.device{position:relative;height:740px;border-radius:44px;background:var(--black);overflow:hidden;border:1px solid var(--line);box-shadow:0 0 0 7px #0a0a0a,0 0 0 8px var(--line);isolation:isolate}
+.sbar{position:absolute;inset:0 0 auto;height:34px;display:flex;justify-content:space-between;align-items:center;padding:0 26px;font:11px var(--mono);color:var(--soft);z-index:30;pointer-events:none}
+.sbar::after{content:"";position:absolute;left:50%;top:10px;width:12px;height:12px;margin-left:-6px;border-radius:50%;background:#0d0d0d;box-shadow:0 0 0 1px #1a1a1a}
+.app{position:absolute;inset:34px 0 0;display:flex;flex-direction:column;font-size:15px}
+.apphead{display:grid;grid-template-columns:40px minmax(0,1fr) auto;gap:12px;align-items:center;padding:8px 16px 10px;flex:none}
+.rb{width:40px;height:40px;border-radius:999px;border:1px solid var(--line);background:transparent;display:grid;place-items:center;padding:0;color:var(--white)}
+.body{flex:1;min-height:0;overflow:auto;padding:2px 16px 104px;display:flex;flex-direction:column;gap:12px;scrollbar-width:none}
+.body::-webkit-scrollbar{display:none}
+.ttl{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px}
+.ttl>span{display:inline-flex;align-items:center;gap:8px;min-width:0}
+.lnk{background:none;border:none;padding:4px 0;color:var(--grey);font:11px var(--mono);letter-spacing:.12em;text-transform:uppercase;text-decoration:underline;text-underline-offset:3px}
+
+/* Controls from theme.css */
+.pill{position:relative;display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:48px;padding:0 22px;border-radius:999px;border:none;background:var(--white);color:var(--black);font-weight:600;transition:opacity .15s,transform .1s,background .2s;overflow:hidden;white-space:nowrap}
+.pill:active:not(:disabled){transform:scale(.97)}
+.pill:disabled{opacity:.3;cursor:default}
+.pill.ghost{background:transparent;color:var(--white);border:1px solid var(--line)}
+.pill.danger{background:transparent;color:var(--red);border:1px solid var(--line)}
+.pill.wide{width:100%}
+.pill.sm{min-height:36px;padding:0 16px;font-size:13px}
+.switch{appearance:none;flex:none;width:46px;height:28px;margin:0;border-radius:999px;background:var(--surface-raised);border:1px solid var(--line);position:relative;transition:background .15s;cursor:pointer}
+.switch::after{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:var(--grey);transition:transform .15s,background .15s}
+.switch:checked{background:var(--white);border-color:var(--white)}
+.switch:checked::after{transform:translateX(18px);background:var(--black)}
+
+/* Bars */
+.bar{height:4px;border-radius:99px;background:var(--surface-raised);overflow:hidden;position:relative}
+.bar i{position:absolute;inset:0 auto 0 0;width:0;background:var(--white);border-radius:inherit}
+.bar.big{height:8px}
+.bar.sm{height:3px}
+.on>.fm .bar i,.on .bar i,.bar.run i{background:linear-gradient(90deg,#fff 0 35%,#9a9a9a 50%,#fff 65% 100%);background-size:220px 100%;animation:shimmer 1.4s linear infinite}
+@keyframes shimmer{from{background-position:220px 0}to{background-position:-220px 0}}
+
+/* Thumbnails: photos are the user's colour; documents are a type tag */
+.th{width:40px;height:40px;border-radius:10px;flex:none;position:relative;overflow:hidden;display:grid;place-items:center}
+.th.img{background:radial-gradient(circle at 72% 28%,rgba(255,255,255,.38) 0 9%,transparent 10%),linear-gradient(200deg,transparent 55%,rgba(0,0,0,.35) 56%),linear-gradient(160deg,var(--a),var(--b))}
+.th.doc{border:1px solid var(--line);background:var(--black);font:9px var(--mono);letter-spacing:.06em;color:var(--grey)}
+.th .dur{position:absolute;right:3px;bottom:3px;font:8px/1 var(--mono);font-style:normal;background:rgba(0,0,0,.65);padding:2px 3px;border-radius:4px;color:#fff}
+.th.lg{width:72px;height:72px;border-radius:var(--radius-small)}
+.th.lg.doc{font-size:11px}
+.th.fill{width:100%;height:100%;border-radius:inherit}
+
+/* Check stroke that draws itself */
+.ck path{stroke-dasharray:24;stroke-dashoffset:0}
+.ok .ck path,.drawn .ck path{animation:draw .4s var(--ease)}
+@keyframes draw{from{stroke-dashoffset:24}}
+
+/* Motion vocabulary */
+@keyframes pop{from{opacity:0;transform:scale(.55)}}
+@keyframes slidein{from{opacity:0;transform:translateX(28px)}}
+@keyframes fadeup{from{opacity:0;transform:translateY(10px)}}
+@keyframes rise{from{transform:translateY(130%)}}
+@keyframes sheetup{from{transform:translateY(100%)}}
+@keyframes dropin{from{transform:translateY(-130%)}}
+@keyframes fadein{from{opacity:0}}
+@keyframes out{to{opacity:0;transform:scale(.6)}}
+@keyframes bump{30%{transform:translateY(-8px) scale(1.04)}}
+@keyframes ripple{from{transform:scale(.7);opacity:.55}to{transform:scale(2.3);opacity:0}}
+@keyframes floatin{from{opacity:0;transform:translate(-50%,-46%) scale(.96)}}
+@keyframes sidein{from{opacity:0;transform:translateX(40px)}}
+.in{animation:pop .35s var(--ease) both;animation-delay:var(--d,0ms)}
+.in.sl{animation-name:slidein}
+.out{animation:out .2s ease-in forwards!important}
+.fu{animation:fadeup .35s var(--ease) both;animation-delay:var(--d,0ms)}
+
+/* Send pill that becomes its own progress bar */
+.sendp .pfill{position:absolute;inset:0 auto 0 0;width:var(--p,0%);background:var(--white);transition:width .1s linear}
+.sendp .ptxt{position:relative;display:inline-flex;align-items:center;gap:8px}
+.sendp.go{background:var(--surface-raised);color:var(--white);opacity:1}
+.sendp.go .ptxt{mix-blend-mode:difference;color:#fff}
+
+/* ---------- 01 Pick ---------- */
+.hero{display:flex;flex-direction:column;gap:10px;padding:22px}
+.hero h1{font-size:60px;letter-spacing:-.02em}
+.srcs{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.src{display:flex;flex-direction:column;align-items:flex-start;gap:22px;border:none;text-align:left;padding:18px;transition:transform .1s,background .15s}
+.src:active:not(:disabled){transform:scale(.97)}
+.src:hover:not(:disabled){background:#161616}
+.src b{display:block;font-weight:500;font-size:16px}
+.src .label{font-size:10px}
+.src:disabled{opacity:.4}
+.tstrip{display:flex;gap:8px;overflow-x:auto;scrollbar-width:none;padding:6px 2px 4px;margin:0 -2px}
+.tt{position:relative;flex:none}
+.xb{position:absolute;top:-5px;right:-5px;width:22px;height:22px;border-radius:50%;border:2px solid var(--surface);background:var(--white);color:var(--black);display:grid;place-items:center;padding:0}
+.xb svg{width:11px;height:11px;stroke-width:2.4}
+.sum{display:flex;align-items:baseline;gap:10px;margin-top:12px}
+.sum .display{font-size:34px}
+.emptyt{border:1px dashed var(--line);border-radius:var(--radius-small);padding:16px;display:grid;gap:6px}
+.hrow{display:grid;grid-template-columns:18px minmax(0,1fr) auto;gap:10px;align-items:center;padding:10px 0;border-top:1px solid var(--line);font-size:14px}
+.hrow:first-of-type{border-top:none;padding-top:0}
+.hrow span:nth-child(2){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hrow svg{color:var(--grey)}
+.dockb{position:absolute;left:16px;right:16px;bottom:22px;display:flex;gap:8px;z-index:5}
+.dockb .pill{flex:1}
+.dockb::before{content:"";position:absolute;left:-16px;right:-16px;bottom:-22px;height:110px;background:linear-gradient(transparent,var(--black) 45%);z-index:-1;pointer-events:none}
+
+.addrow{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.lrow{display:grid;grid-template-columns:40px minmax(0,1fr) 32px;gap:12px;align-items:center;padding:9px 0;border-top:1px solid var(--line)}
+.ttl+.lrow{border-top:none;padding-top:0}
+.fm{display:grid;gap:4px;min-width:0}
+.fn{font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fm .label{font-size:10px}
+.xr{width:32px;height:32px;border-radius:50%;border:1px solid var(--line);background:transparent;color:var(--grey);display:grid;place-items:center;padding:0}
+.xr:hover{color:var(--white)}
+.dockbar{position:absolute;left:12px;right:12px;bottom:18px;z-index:5;display:flex;align-items:center;gap:14px;padding:8px 8px 8px 20px;border-radius:999px;background:var(--surface-raised);border:1px solid var(--line);box-shadow:0 20px 50px rgba(0,0,0,.8)}
+.dockbar.rise{animation:rise .45s var(--ease) both}
+.dockbar>div{display:flex;align-items:baseline;gap:10px;flex:1;min-width:0}
+.dockbar .display{font-size:30px}
+.dockbar .pill{min-height:44px}
+
+.ctr{align-items:flex-start;gap:6px}
+.ctr .big{font-size:104px;letter-spacing:-.02em;display:block}
+.ctr .big.bump{animation:bump .35s var(--ease)}
+.cgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.gt{position:relative;aspect-ratio:1;border:none;padding:0;border-radius:var(--radius-small);background:var(--surface);overflow:hidden;display:block}
+.gt .th.doc{border-radius:var(--radius-small);font-size:12px}
+.gt .gck{position:absolute;top:7px;right:7px;width:22px;height:22px;border-radius:50%;background:var(--white);color:var(--black);display:grid;place-items:center}
+.gt .gck svg{width:12px;height:12px;stroke-width:2.6}
+.gt .gn{position:absolute;left:0;right:0;bottom:0;padding:14px 8px 6px;font:9px var(--mono);letter-spacing:.04em;text-align:left;background:linear-gradient(transparent,rgba(0,0,0,.75));overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#ddd}
+.gt:active{transform:scale(.96)}
+.gt.ghost{border:1px dashed var(--line);background:transparent}
+.dockc{position:absolute;left:16px;right:16px;bottom:22px;display:flex;gap:10px;align-items:flex-end;z-index:5}
+.dockc .sendp{flex:1}
+.fab{position:relative;flex:none}
+.fab .rbig{width:48px;height:48px;border-radius:50%;border:1px solid var(--line);background:var(--surface-raised);color:var(--white);display:grid;place-items:center;padding:0;transition:transform .25s var(--ease),background .2s,color .2s}
+.fab.open .rbig{transform:rotate(45deg);background:var(--white);color:var(--black)}
+.fab .opts{position:absolute;left:0;bottom:58px;display:grid;gap:8px;pointer-events:none}
+.fab .opts .pill{opacity:0;transform:translateY(12px) scale(.9);transition:opacity .2s,transform .25s var(--ease);background:var(--surface-raised);color:var(--white);border:1px solid var(--line);justify-content:flex-start}
+.fab.open .opts{pointer-events:auto}
+.fab.open .opts .pill{opacity:1;transform:none}
+.fab.open .opts .pill:nth-child(1){transition-delay:.05s}
+.fabscrim{position:absolute;inset:0;background:rgba(0,0,0,.6);z-index:4;animation:fadein .2s both}
+
+/* ---------- 01+ Mix ---------- */
+.bmp{animation:bump .35s var(--ease)}
+.ctr.mini{align-items:stretch;gap:10px}
+.ctr.mini .big{font-size:84px;line-height:.82;margin:4px 0 2px}
+.srcs.slim .src{flex-direction:row;align-items:center;gap:12px;padding:14px 16px}
+.src.cnt{gap:14px;padding:16px 16px 14px}
+.src.cnt .srct{display:flex;justify-content:space-between;align-items:center;width:100%;color:var(--grey)}
+.src.cnt .display{font-size:58px;line-height:.85;display:block;color:var(--white)}
+.src.cnt .display.z{color:var(--line)}
+.src.cnt .srcl{display:flex;justify-content:space-between;align-items:center;width:100%}
+.src.cnt .srcl b{font-size:15px}
+.src.cnt .srcl svg{width:16px;height:16px;color:var(--grey)}
+.pilehero{display:grid;grid-template-columns:minmax(0,1fr) 124px;gap:6px;align-items:center;padding:22px;min-height:200px}
+.pilehero>div{display:grid;justify-items:start}
+.pilehero .big{font-size:96px;line-height:.82;display:block;margin:10px 0 12px}
+.pile{position:relative;width:124px;height:140px;border:none;background:none;padding:0}
+.pile .pl{position:absolute;left:50%;top:50%;width:88px;height:88px;margin:-44px 0 0 -44px;border-radius:var(--radius-small);transform:translate(var(--x),var(--y)) rotate(var(--r));transition:transform .35s var(--ease);box-shadow:0 12px 26px rgba(0,0,0,.7)}
+.pile .pl .th{width:100%;height:100%;border-radius:inherit;font-size:12px}
+.pile .pl.drop{animation:drop .5s var(--ease) both;animation-delay:var(--d,0ms)}
+.pile .pl.empty{border:1px dashed var(--line);box-shadow:none}
+.pile:hover:not(:disabled) .pl:last-child{transform:translate(var(--x),calc(var(--y) - 6px)) rotate(var(--r))}
+@keyframes drop{from{opacity:0;transform:translate(0,-70px) rotate(0) scale(1.25)}}
+.rsheet>.muted,.rsheet>.pill{flex:none}
+.rsheet .oscroll{padding:4px 0}
+
+/* Home tile states */
+.tilerow{display:flex;gap:10px;margin:0 0 20px;flex-wrap:wrap}
+.mtile{width:118px;aspect-ratio:1;display:flex;flex-direction:column;justify-content:space-between;padding:14px;border-radius:20px;background:var(--surface)}
+.mtile .display{font-size:32px}
+.mtile .label{font-size:9px;letter-spacing:.1em;display:flex;align-items:center;gap:6px}
+
+/* ---------- 02 Send ---------- */
+.tx{gap:12px}
+.tx .row{display:inline-flex;align-items:center;gap:8px}
+.tx .pct{font-size:76px;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.meta3{display:flex;justify-content:space-between;gap:8px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.tx .meta3{font-size:10px;letter-spacing:.06em}
+.meta3 b{color:var(--white);font-weight:400}
+.frow{display:grid;grid-template-columns:40px minmax(0,1fr) 44px;gap:12px;align-items:center;padding:9px 0;border-top:1px solid var(--line);transition:opacity .3s}
+.ttl+.frow{border-top:none;padding-top:0}
+.frow.q{opacity:.45}
+.frow .st{text-align:right;font-size:10px;justify-self:end;font-variant-numeric:tabular-nums}
+.frow.on .st{color:var(--white)}
+.frow.ok .st{color:var(--white);width:24px;height:24px;border-radius:50%;border:1px solid var(--grey-dim);display:grid;place-items:center}
+.frow.ok .bar i{background:var(--grey-dim)}
+.donehero h1{font-size:76px}
+.done-in{animation:fadeup .45s var(--ease) both}
+
+.dialwrap{position:relative;width:272px;height:272px;margin:4px auto 0;flex:none}
+.dialwrap svg{width:100%;height:100%;display:block}
+.dialwrap circle{fill:#202020;transition:fill .15s}
+.dialwrap circle.a{fill:#3a3a3a}
+.dialwrap circle.l{fill:#fff}
+.dialwrap circle.h{fill:var(--red)}
+.dialwrap circle.dn{fill:var(--soft)}
+.dialc{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:6px;text-align:center}
+.dialc .display{font-size:64px;font-variant-numeric:tabular-nums}
+.curcard{display:grid;grid-template-columns:40px minmax(0,1fr);gap:12px;align-items:center;padding:16px}
+.curcard .fm{gap:7px}
+.curcard .meta3{font-size:10px}
+.legend{display:flex;flex-wrap:wrap;gap:6px}
+.lg{display:inline-flex;align-items:center;gap:6px;font:10px var(--mono);letter-spacing:.06em;color:var(--grey);border:1px solid var(--line);border-radius:999px;padding:5px 10px;max-width:100%;transition:color .2s,border-color .2s}
+.lg span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:110px}
+.lg.on{color:var(--white);border-color:var(--grey-dim)}
+.lg.ok{color:var(--soft)}
+.lg.on .dot{background:var(--red);animation:blink 1.2s steps(2,jump-none) infinite}
+.lg.ok .dot{background:var(--white)}
+
+.bignum{display:flex;align-items:baseline;gap:10px}
+.bignum .display{font-size:68px;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.segstrip{display:flex;gap:3px;height:30px}
+.segstrip>i{position:relative;border-radius:6px;background:var(--surface-raised);overflow:hidden;min-width:6px}
+.segstrip>i>b{position:absolute;inset:0 auto 0 0;width:0;background:var(--white)}
+.segstrip>i.on{box-shadow:inset 0 0 0 1px var(--grey-dim)}
+.segstrip>i.on>b::after{content:"";position:absolute;right:0;top:0;bottom:0;width:2px;background:var(--red)}
+.segstrip>i.ok>b{background:var(--soft)}
+.spark{display:flex;align-items:flex-end;justify-content:space-between;gap:12px}
+.spark svg{height:34px;width:auto;flex:none}
+.spark circle{fill:#232323}
+.spark circle.l{fill:var(--white)}
+.spark circle.t{fill:var(--red)}
+.srow{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:10px;align-items:center;padding:10px 0;border-top:1px solid var(--line);font-size:14px;transition:opacity .3s,color .3s}
+.ttl+.srow{border-top:none;padding-top:0}
+.srow.q{opacity:.45}
+.srow.on .n{color:var(--red)}
+.srow .st{font-size:10px;font-variant-numeric:tabular-nums}
+.srow.on .st,.srow.ok .st{color:var(--white)}
+
+/* ---------- 03 Phone asks ---------- */
+.bgpage{filter:saturate(.8)}
+.scrim2{position:absolute;inset:0;background:rgba(0,0,0,.62);z-index:10;animation:fadein .3s both}
+.sheet{position:absolute;left:0;right:0;bottom:0;z-index:11;background:var(--surface);border-radius:28px 28px 0 0;padding:10px 20px 22px;display:flex;flex-direction:column;gap:12px;animation:sheetup .5s var(--ease) both;max-height:92%;overflow:hidden}
+.sheet .oscroll{flex:0 1 auto;min-height:0;overflow:auto;scrollbar-width:none}
+.sheet .swrow,.sheet .btns2,.sheet .ohead,.sheet .ttl,.sheet .drain,.sheet .grab{flex:none}
+.sheet .grab{width:36px;height:4px;border-radius:99px;background:var(--line);margin:0 auto 4px}
+.drain{height:2px;background:var(--line);border-radius:99px;overflow:hidden}
+.drain i{display:block;height:100%;background:var(--red);transition:width 1s linear;width:100%}
+.ohead h2{font-size:46px;margin:2px 0 6px}
+.olist{list-style:none;margin:0;padding:0}
+.olist li{display:grid;grid-template-columns:36px minmax(0,1fr) auto;gap:12px;align-items:center;padding:8px 0;border-top:1px solid var(--line);font-size:14px}
+.olist li:first-child{border-top:none}
+.olist .th{width:36px;height:36px}
+.olist li span:nth-child(2){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.olist .label{font-size:10px}
+.more{background:none;border:none;padding:8px 0 0;color:var(--soft);font:11px var(--mono);letter-spacing:.1em;text-transform:uppercase;text-align:left;display:flex;gap:6px;align-items:center}
+.swrow{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);font-size:14px}
+.btns2{display:grid;grid-template-columns:1fr 1.4fr;gap:8px}
+.toastp{position:absolute;left:50%;bottom:28px;transform:translateX(-50%);background:var(--surface-raised);border:1px solid var(--line);border-radius:999px;padding:10px 16px;font:10px var(--mono);letter-spacing:.08em;text-transform:uppercase;white-space:nowrap;max-width:calc(100% - 24px);overflow:hidden;text-overflow:ellipsis;z-index:20;animation:toastin .3s var(--ease) both}
+@keyframes toastin{from{opacity:0;transform:translate(-50%,10px)}}
+
+.take{position:absolute;inset:0;z-index:12;display:flex;flex-direction:column;align-items:center;text-align:center;padding:40px 24px 30px;gap:10px;animation:fadein .35s both}
+.ripwrap{position:relative;width:150px;height:150px;display:grid;place-items:center;margin:14px 0 18px;flex:none}
+.ripwrap .rp{position:absolute;inset:30px;border-radius:50%;border:1px solid var(--white);animation:ripple 2.4s ease-out infinite}
+.ripwrap .rp:nth-child(2){animation-delay:.8s}
+.ripwrap .rp:nth-child(3){animation-delay:1.6s}
+.ripwrap .core{position:relative;width:90px;height:90px;border-radius:50%;background:var(--white);color:var(--black);display:grid;place-items:center}
+.ripwrap svg.ring{position:absolute;inset:0;width:150px;height:150px;transform:rotate(-90deg)}
+.ripwrap svg.ring circle{fill:none;stroke-width:4;stroke-linecap:round}
+.take h2{font-size:64px}
+.take p{margin:0;color:var(--soft)}
+.take .olist{width:100%;text-align:left}
+.take .listcard{width:100%;padding:12px 16px;max-height:220px;overflow:auto;scrollbar-width:none;animation:fadeup .3s var(--ease) both}
+.callbtns{display:flex;justify-content:space-around;width:100%;margin-top:auto}
+.callbtns>div{display:grid;justify-items:center;gap:10px}
+.cb{width:72px;height:72px;border-radius:50%;display:grid;place-items:center;padding:0;border:1px solid var(--line);background:transparent;color:var(--red);transition:transform .1s}
+.cb.acc{background:var(--white);color:var(--black);border:none}
+.cb:active{transform:scale(.94)}
+.cb svg{width:28px;height:28px;stroke-width:2.2}
+
+.hun{position:absolute;left:8px;right:8px;top:8px;z-index:25;background:#2b2b2d;border-radius:26px;padding:14px 16px 6px;box-shadow:0 18px 40px rgba(0,0,0,.7);animation:dropin .5s var(--ease) both;font-family:system-ui,"Roboto",sans-serif}
+.hun .hh{display:flex;align-items:center;gap:8px;font-size:11px;color:#bbb}
+.hun .appic{width:18px;height:18px;border-radius:50%;background:var(--white);color:var(--black);display:grid;place-items:center;font:700 9px var(--mono)}
+.hun b{display:block;font-weight:500;font-size:14px;margin:8px 0 2px;color:#f2f2f2}
+.hun .tx2{font-size:13px;color:#b9b9b9;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hun .hact{display:flex;gap:4px;margin-top:6px}
+.hun .hact button{background:none;border:none;padding:10px 12px 10px 0;color:#e9e9e9;font-size:13px;font-weight:500}
+.hun .abar{height:4px;border-radius:99px;background:#444;margin:10px 0 6px;overflow:hidden;position:relative}
+.hun .abar i{position:absolute;inset:0 auto 0 0;background:#e9e9e9;border-radius:inherit}
+.offercard{border:1px solid var(--white);animation:fadeup .4s var(--ease) both}
+.offercard .who{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+.offercard .who .ic{width:40px;height:40px;border-radius:50%;background:var(--white);color:var(--black);display:grid;place-items:center;flex:none}
+.offercard .who b{display:block;font-weight:500}
+.offercard .btns2{margin-top:14px}
+.offercard .pill{min-height:42px}
+
+/* ---------- 04 Computer asks ---------- */
+.desks{display:grid;gap:44px}
+.dv{display:grid;gap:14px}
+.dv .vnote{min-height:0;max-width:80ch}
+.desk{position:relative;height:580px;border-radius:var(--radius);overflow:hidden;background:#070707;border:1px solid var(--line)}
+.faux{position:absolute;inset:14px;display:grid;grid-template-columns:1.25fr 1fr;gap:10px}
+.faux>div{border:2px solid #232323;background:#0b0b0b;background-image:repeating-linear-gradient(#0b0b0b 0 18px,#141414 18px 22px);background-size:60% 22px;background-repeat:repeat-y;background-position:22px 26px}
+.faux>div.foc{border-color:transparent;background-clip:padding-box;outline:2px solid var(--hypr-a);outline-offset:-2px}
+.tilewin{padding:2px;background:linear-gradient(45deg,var(--hypr-a),var(--hypr-b));box-shadow:0 30px 90px rgba(0,0,0,.8)}
+.popc{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:min(420px,calc(100% - 28px));animation:floatin .4s var(--ease) both;z-index:3}
+.pw{background:var(--black);padding:22px;display:flex;flex-direction:column;gap:14px;max-height:520px}
+.phead{display:flex;justify-content:space-between;align-items:center}
+.ib{width:32px;height:32px;border-radius:50%;border:1px solid var(--line);background:transparent;display:grid;place-items:center;padding:0;color:var(--white)}
+.ofh{display:grid;grid-template-columns:auto 1fr;gap:14px;align-items:center}
+.devic{width:52px;height:52px;border-radius:50%;border:1px solid var(--line);display:grid;place-items:center}
+.ofh .display{font-size:40px}
+.pw .olist{max-height:212px;overflow:auto;scrollbar-width:none}
+.sel{display:inline-flex;align-items:center;justify-content:space-between;gap:10px;min-height:34px;padding:0 14px;border-radius:var(--radius-small);border:1px solid var(--line);font:12px var(--mono);background:transparent;color:var(--white)}
+.sel::after{content:"▾";color:var(--grey)}
+.kv{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:13px;color:var(--soft)}
+.btnrow{display:flex;justify-content:flex-end;align-items:center;gap:8px}
+.btnrow .label{margin-right:auto;font-size:10px;font-variant-numeric:tabular-nums}
+.pw .pill{min-height:40px;font-size:14px}
+.cornerc{position:absolute;right:16px;top:16px;width:min(340px,calc(100% - 32px));z-index:3;animation:sidein .45s var(--ease) both}
+.cw{background:var(--black);padding:14px 16px;display:flex;flex-direction:column;gap:10px}
+.cw .who{display:grid;grid-template-columns:36px minmax(0,1fr) auto;gap:10px;align-items:center}
+.cw .who .devic{width:36px;height:36px}
+.cw .who b{display:block;font-weight:500;font-size:14px}
+.cw .who small{display:block;color:var(--grey);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cw .pill{min-height:34px;font-size:13px;padding:0 14px}
+.cw .olist{max-height:150px;overflow:auto;scrollbar-width:none;animation:fadeup .3s var(--ease) both}
+.cw .olist li{grid-template-columns:30px minmax(0,1fr) auto;padding:6px 0;font-size:13px}
+.cw .olist .th{width:30px;height:30px;font-size:8px}
+.notif{position:absolute;right:16px;top:16px;width:min(380px,calc(100% - 32px));z-index:3;background:#1e1f24;border:2px solid #4a4d57;border-radius:8px;padding:12px 14px;display:grid;grid-template-columns:40px 1fr;gap:12px;font:13px/1.35 system-ui,sans-serif;color:#e6e6e6;animation:sidein .35s ease-out both}
+.notif .nic{width:40px;height:40px;border-radius:8px;background:#000;display:grid;place-items:center;font:700 13px var(--mono);color:#fff;border:1px solid #333}
+.notif b{display:block;font-weight:600;margin-bottom:2px}
+.notif .nb{color:#b8bac2;overflow:hidden;text-overflow:ellipsis}
+.notif .nact{grid-column:1/-1;display:flex;gap:6px}
+.notif .nact button{flex:1;background:#2c2e36;border:1px solid #3c3f49;border-radius:6px;padding:7px 0;color:#e6e6e6;font:13px system-ui,sans-serif}
+.notif .nact button:hover{background:#363944}
+.notif .nbar{height:6px;border-radius:3px;background:#2c2e36;margin-top:8px;overflow:hidden;position:relative}
+.notif .nbar i{position:absolute;inset:0 auto 0 0;background:#9aa4c7}
+.deskmsg{position:absolute;left:50%;bottom:20px;transform:translateX(-50%);z-index:4}
+
+/* ---------- Decisions ---------- */
+.sec h2.big{font-size:32px;font-weight:500;margin:12px 0 24px}
+.qs{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}
+.qs .card{display:grid;gap:8px;align-content:start}
+.qs h3{margin:0;font-size:17px;font-weight:500}
+.qs p{margin:0;color:var(--grey);font-size:14px}
+.qs .lean{font:12px var(--mono);color:var(--soft);border-left:2px solid var(--red);padding-left:10px}
+.picks{margin-top:12px;display:grid;grid-template-columns:1fr auto;gap:18px 24px;align-items:center}
+.picks dl{margin:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.picks dt{font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--grey)}
+.picks dd{margin:6px 0 0;font-family:var(--display);font-weight:700;font-size:40px;line-height:.9;text-transform:uppercase}
+.picks dd.none{color:var(--grey-dim)}
+.picks dd small{display:block;font:11px var(--sans);color:var(--soft);text-transform:none;margin-top:6px}
+
+@media (max-width:960px){
+  .intro,.notes,.qs{grid-template-columns:minmax(0,1fr)}
+  .intro h1{font-size:60px}
+  .picks{grid-template-columns:1fr}
+  .picks dl{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (max-width:450px){.deck{padding:32px 16px 64px}.desk{height:600px}.faux{grid-template-columns:1fr}}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
+  .ripwrap .rp{display:none}
+}
+</style>
+</head>
+<body>
+<div class="deck">
+
+<header class="intro">
+  <div>
+    <span class="label"><span class="dot live" style="margin-right:8px"></span>HyprMobile · File transfer · Design study, round 1 · 2026/12/06</span>
+    <h1 class="display">Send<br>Files</h1>
+    <p>File transfer M2 starts with this mockup. It has four moments: picking what to send, watching it go, the phone being asked, and the computer being asked. Each moment has three variants drawn in the app's own style. They're live: tap, add and remove files, accept or decline, and watch the progress run. Pick one per moment, and the tally at the bottom collects your choices.</p>
+  </div>
+  <div class="card rules">
+    <div><span class="n">01</span><span><b>One computer, so there's no device picker.</b><p>The phone has exactly one paired computer. Sending never asks "to whom", which is the step most share apps open with.</p></span></div>
+    <div><span class="n">02</span><span><b>Every byte is accounted for.</b><p>Each variant shows progress per file and for the whole batch, with speed and time left.</p></span></div>
+    <div><span class="n">03</span><span><b>Being asked is a full stop.</b><p>An offer shows who, how many, how big and where it lands, and Accept is the biggest thing on screen. No thumbnails, since none travel before you accept.</p></span></div>
+    <div><span class="n">04</span><span><b>Red means live.</b><p>Red marks a transfer in flight, a countdown or a destructive action, and nothing else.</p></span></div>
+  </div>
+</header>
+
+<nav class="index" aria-label="Sections">
+  <a href="#pick">01 Pick</a><a href="#pick2">01+ Mix</a><a href="#send">02 Send</a><a href="#ask-phone">03 Phone asks</a><a href="#ask-pc">04 Computer asks</a><a href="#decide">Decisions</a>
+  <span class="sp"></span>
+  <span class="label tally" id="tally">Picked <b>0</b> / 4</span>
+</nav>
+
+<!-- ============ 01 PICK ============ -->
+<section class="sec" id="pick">
+  <div class="notes">
+    <div>
+      <div class="num">01</div>
+      <h2>Pick what to send</h2>
+      <p class="lede">The Files tile on Home opens this page. Photos opens Android's Photo Picker and Files opens the document picker. Here both add a few sample items. The selection stays on the phone until you send it, and the Send button becomes its own progress bar.</p>
+      <div class="tilerow" aria-label="Home tile states">
+        <div class="mtile"><span class="label">Files</span><span class="display">Send</span><span class="label">to Tera</span></div>
+        <div class="mtile"><span class="label"><span class="dot blink"></span>Files</span><span class="display">64%</span><span class="label">6 to Tera</span></div>
+        <div class="mtile" style="outline:1px solid var(--white);outline-offset:-1px"><span class="label">Files</span><span class="display">Ask</span><span class="label">3 from Tera</span></div>
+      </div>
+    </div>
+    <div>
+      <ul class="pc">
+        <li class="plus"><span><b>A</b> is photo-first: big source tiles and a strip of thumbnails, like a contact sheet you're about to post.</span></li>
+        <li class="plus"><span><b>B</b> is name-first: a plain list with sizes, so documents read as well as photos. Send rides in a dock.</span></li>
+        <li class="plus"><span><b>C</b> is count-first: a dot-matrix counter and a grid you tap to deselect. Sources hide behind one + button.</span></li>
+        <li class="q"><span>Share-sheet sends ("Send file to computer" from any app) skip this page and go straight to 02.</span></li>
+      </ul>
+      <p class="try">Tap Photos or Files a few times, remove one, then Send.</p>
+    </div>
+  </div>
+  <div class="phones">
+    <div class="ph" data-sel="A" data-g="pick" data-v="A">
+      <div class="vh label"><span><b>A</b>Tray</span><button class="pickbtn">Pick</button></div>
+      <div class="device"><div class="sbar"><span>12:04</span><span>5G · 82%</span></div><div class="app"></div></div>
+      <p class="vnote"><b>Feels like a camera roll.</b> Strongest for photos, and the history sits right below. Long file names are hidden in the strip.</p>
+      <div class="ctrls"><button class="chip" data-act="reset">Reset</button></div>
+    </div>
+    <div class="ph" data-sel="B" data-g="pick" data-v="B">
+      <div class="vh label"><span><b>B</b>List</span><button class="pickbtn">Pick</button></div>
+      <div class="device"><div class="sbar"><span>12:04</span><span>5G · 82%</span></div><div class="app"></div></div>
+      <p class="vnote"><b>Reads like the Notifications card.</b> Every name and size is visible and removable. The dock rises with the first item.</p>
+      <div class="ctrls"><button class="chip" data-act="reset">Reset</button></div>
+    </div>
+    <div class="ph" data-sel="C" data-g="pick" data-v="C">
+      <div class="vh label"><span><b>C</b>Counter</span><button class="pickbtn">Pick</button></div>
+      <div class="device"><div class="sbar"><span>12:04</span><span>5G · 82%</span></div><div class="app"></div></div>
+      <p class="vnote"><b>The most Nothing-like.</b> The count is the hero and the grid is the review. The trade-off is one extra tap to reach the pickers.</p>
+      <div class="ctrls"><button class="chip" data-act="reset">Reset</button></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 01+ MIX ============ -->
+<section class="sec" id="pick2">
+  <div class="notes">
+    <div>
+      <div class="num">01+</div>
+      <h2>Tray and Counter, mixed</h2>
+      <p class="lede">Round two of Pick, after you liked A and C. Every mix keeps A's Photos and Files one tap away, so there's no + menu, and keeps C's count as the hero. They differ in where the count lives and how you review what you've picked.</p>
+    </div>
+    <div>
+      <ul class="pc">
+        <li class="plus"><span><b>D</b> is the straight merge: C's counter on top, A's sources as a slim pair, and C's tap-to-remove grid below.</span></li>
+        <li class="plus"><span><b>E</b> makes the source tiles the counters. Photos and Files each count their own, and A's strip holds the selection.</span></li>
+        <li class="plus"><span><b>F</b> stacks picks beside the count like prints on a desk. Tap the pile to review them in C's grid.</span></li>
+        <li class="q"><span>All three keep the Send pill that fills as it sends, and lead into 02 Ledger.</span></li>
+      </ul>
+      <p class="try">Add a few of each, remove one, open F's pile, then Send.</p>
+    </div>
+  </div>
+  <div class="phones">
+    <div class="ph" data-sel="D" data-g="pick" data-v="D">
+      <div class="vh label"><span><b>D</b>Grid</span><button class="pickbtn">Pick</button></div>
+      <div class="device"><div class="sbar"><span>12:04</span><span>5G · 82%</span></div><div class="app"></div></div>
+      <p class="vnote"><b>Everything on one screen.</b> Count, sources and grid together. A big batch makes the page long, so History moves behind the header icon.</p>
+      <div class="ctrls"><button class="chip" data-act="reset">Reset</button></div>
+    </div>
+    <div class="ph" data-sel="E" data-g="pick" data-v="E">
+      <div class="vh label"><span><b>E</b>Split</span><button class="pickbtn">Pick</button></div>
+      <div class="device"><div class="sbar"><span>12:04</span><span>5G · 82%</span></div><div class="app"></div></div>
+      <p class="vnote"><b>The count says what kind.</b> Mixed batches read at a glance, and the tile you tapped bumps. The total moves into the Send pill.</p>
+      <div class="ctrls"><button class="chip" data-act="reset">Reset</button></div>
+    </div>
+    <div class="ph" data-sel="F" data-g="pick" data-v="F">
+      <div class="vh label"><span><b>F</b>Pile</span><button class="pickbtn">Pick</button></div>
+      <div class="device"><div class="sbar"><span>12:04</span><span>5G · 82%</span></div><div class="app"></div></div>
+      <p class="vnote"><b>The most playful.</b> The page stays the same height however much you pick, so History stays in view. Reviewing costs one tap.</p>
+      <div class="ctrls"><button class="chip" data-act="reset">Reset</button></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 02 SEND ============ -->
+<section class="sec" id="send">
+  <div class="notes">
+    <div>
+      <div class="num">02</div>
+      <h2>Watch it go</h2>
+      <p class="lede">Six files (four photos, a video and an album track, 76 MB) go to Tera. The computer accepts phones automatically by default, so the "waiting for Tera" step is brief. The same layout serves both directions; receiving only changes the words and the arrow. Cancel stops the batch: files that finished stay, and the rest are discarded.</p>
+    </div>
+    <div>
+      <ul class="pc">
+        <li class="plus"><span><b>A</b> Ledger: a big percentage, a total bar, then a row per file with its own bar.</span></li>
+        <li class="plus"><span><b>B</b> Dial: a ring of dots where each file is an arc sized by its bytes, so total and per-file progress share one shape.</span></li>
+        <li class="plus"><span><b>C</b> Strip: one segmented bar, one segment per file, with a dot-matrix speed graph.</span></li>
+        <li class="q"><span>The Android notification shows the same total with Cancel while the app is closed.</span></li>
+      </ul>
+      <p class="try">Progress starts when a phone scrolls into view. Pause, Cancel and Replay all work.</p>
+    </div>
+  </div>
+  <div class="phones">
+    <div class="ph" data-tx="A" data-g="send" data-v="A">
+      <div class="vh label"><span><b>A</b>Ledger</span><button class="pickbtn">Pick</button></div>
+      <div class="device"><div class="sbar"><span>12:05</span><span>5G · 81%</span></div><div class="app"></div></div>
+      <p class="vnote"><b>The plainest.</b> Every number is there and it scales to 500 files. It's also the most like every other transfer screen.</p>
+      <div class="ctrls"><button class="chip" data-act="replay">Replay</button><button class="chip" data-act="pause">Pause</button></div>
+    </div>
+    <div class="ph" data-tx="B" data-g="send" data-v="B">
+      <div class="vh label"><span><b>B</b>Dial</span><button class="pickbtn">Pick</button></div>
+      <div class="device"><div class="sbar"><span>12:05</span><span>5G · 81%</span></div><div class="app"></div></div>
+      <p class="vnote"><b>The signature piece</b>, in the style of Nothing's Glyph widgets. With hundreds of files the arcs become single dots, and the list does the talking.</p>
+      <div class="ctrls"><button class="chip" data-act="replay">Replay</button><button class="chip" data-act="pause">Pause</button></div>
+    </div>
+    <div class="ph" data-tx="C" data-g="send" data-v="C">
+      <div class="vh label"><span><b>C</b>Strip</span><button class="pickbtn">Pick</button></div>
+      <div class="device"><div class="sbar"><span>12:05</span><span>5G · 81%</span></div><div class="app"></div></div>
+      <p class="vnote"><b>Total and per-file in one bar.</b> The video's long segment shows where the time goes. The speed graph shows when Wi-Fi dips.</p>
+      <div class="ctrls"><button class="chip" data-act="replay">Replay</button><button class="chip" data-act="pause">Pause</button></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 03 PHONE ASKS ============ -->
+<section class="sec" id="ask-phone">
+  <div class="notes">
+    <div>
+      <div class="num">03</div>
+      <h2>The phone is asked</h2>
+      <p class="lede">Tera offers files and the phone is set to ask, which is the default for computer → phone. Android always gets a notification with Accept and Decline, because it has to work locked and with the app closed. These variants are what you see with the app open. With no answer, the offer declines itself after two minutes.</p>
+    </div>
+    <div>
+      <ul class="pc">
+        <li class="plus"><span><b>A</b> Sheet: slides up over whatever page you're on. A red line drains with the countdown.</span></li>
+        <li class="plus"><span><b>B</b> Takeover: full screen, like an incoming call. Hard to miss, and loud.</span></li>
+        <li class="plus"><span><b>C</b> Heads-up plus card: the system notification drops in, and the Files page carries the same offer as a card.</span></li>
+        <li class="q"><span>"Always accept from Tera" sets auto-accept for that computer only.</span></li>
+      </ul>
+      <p class="try">Try 27 files to see the list fold to "+N more". Accept runs it to the end.</p>
+    </div>
+  </div>
+  <div class="phones">
+    <div class="ph" data-ask="A" data-g="askp" data-v="A">
+      <div class="vh label"><span><b>A</b>Sheet</span><button class="pickbtn">Pick</button></div>
+      <div class="device"><div class="sbar"><span>12:06</span><span>5G · 81%</span></div><div class="app"></div></div>
+      <p class="vnote"><b>Answers without leaving the page.</b> After Accept the sheet shrinks into the progress it started.</p>
+      <div class="ctrls"><button class="chip" data-act="replay">Offer again</button><button class="chip on" data-act="n3">3 files</button><button class="chip" data-act="n27">27 files</button></div>
+    </div>
+    <div class="ph" data-ask="B" data-g="askp" data-v="B">
+      <div class="vh label"><span><b>B</b>Takeover</span><button class="pickbtn">Pick</button></div>
+      <div class="device"><div class="sbar"><span>12:06</span><span>5G · 81%</span></div><div class="app"></div></div>
+      <p class="vnote"><b>The computer's name, big, in dot-matrix type.</b> The ripples become the progress ring once you accept.</p>
+      <div class="ctrls"><button class="chip" data-act="replay">Offer again</button><button class="chip on" data-act="n3">3 files</button><button class="chip" data-act="n27">27 files</button></div>
+    </div>
+    <div class="ph" data-ask="C" data-g="askp" data-v="C">
+      <div class="vh label"><span><b>C</b>Heads-up</span><button class="pickbtn">Pick</button></div>
+      <div class="device"><div class="sbar"><span>12:06</span><span>5G · 81%</span></div><div class="app"></div></div>
+      <p class="vnote"><b>The quietest.</b> It's the same notification you'd get with the app closed, and the in-app card stays until you answer.</p>
+      <div class="ctrls"><button class="chip" data-act="replay">Offer again</button><button class="chip on" data-act="n3">3 files</button><button class="chip" data-act="n27">27 files</button></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 04 COMPUTER ASKS ============ -->
+<section class="sec" id="ask-pc">
+  <div class="notes">
+    <div>
+      <div class="num">04</div>
+      <h2>The computer is asked</h2>
+      <p class="lede">The phone offers 12 photos to Tera. By default the computer accepts its paired phones without asking (<code>auto_accept_phones = true</code>), and switching that off gives the ask mode drawn here. Switch to Auto-accept to see what you get without the question. Each window is drawn at real pixels over your tiled columns.</p>
+    </div>
+    <div>
+      <ul class="pc">
+        <li class="plus"><span><b>A</b> Popup: a floating hyprKvm window, like the pairing popups. It's the full picture, with the save folder in reach.</span></li>
+        <li class="plus"><span><b>B</b> Corner card: a small floating window in the corner that turns into its own progress card.</span></li>
+        <li class="plus"><span><b>C</b> Desktop notification: what M3 ships before hyprKvm exists. Your notification daemon decides its look; this is an approximation.</span></li>
+        <li class="q"><span>A and B are hyprKvm M6. C stays as the fallback when hyprKvm isn't running.</span></li>
+      </ul>
+      <p class="try">Accept, Decline or let it run. Switch Ask / Auto-accept and replay.</p>
+    </div>
+  </div>
+  <div class="desks">
+    <div class="dv" data-pc="A" data-g="askc" data-v="A">
+      <div class="vh label"><span><b>A</b>Popup</span><button class="pickbtn">Pick</button></div>
+      <div class="desk"><div class="faux"><div class="foc"></div><div></div></div><div class="layer"></div></div>
+      <div class="ctrls"><button class="chip" data-act="replay">Offer again</button><button class="chip on" data-act="ask">Ask</button><button class="chip" data-act="auto">Auto-accept</button></div>
+      <p class="vnote"><b>Centred over your work, like a pairing popup.</b> Esc declines. After Accept the window shows progress and then closes itself. In auto mode it never opens: a small toast says what's arriving.</p>
+    </div>
+    <div class="dv" data-pc="B" data-g="askc" data-v="B">
+      <div class="vh label"><span><b>B</b>Corner card</span><button class="pickbtn">Pick</button></div>
+      <div class="desk" style="height:380px"><div class="faux"><div class="foc"></div><div></div></div><div class="layer"></div></div>
+      <div class="ctrls"><button class="chip" data-act="replay">Offer again</button><button class="chip on" data-act="ask">Ask</button><button class="chip" data-act="auto">Auto-accept</button></div>
+      <p class="vnote"><b>Doesn't steal focus.</b> The same card serves ask mode, progress and done ("Open" / "Show in folder"), so auto-accept still tells you something arrived.</p>
+    </div>
+    <div class="dv" data-pc="C" data-g="askc" data-v="C">
+      <div class="vh label"><span><b>C</b>Notification</span><button class="pickbtn">Pick</button></div>
+      <div class="desk" style="height:300px"><div class="faux"><div class="foc"></div><div></div></div><div class="layer"></div></div>
+      <div class="ctrls"><button class="chip" data-act="replay">Offer again</button><button class="chip on" data-act="ask">Ask</button><button class="chip" data-act="auto">Auto-accept</button></div>
+      <p class="vnote"><b>No new window at all.</b> Accept and Decline are notification actions. Progress uses the <code>value</code> hint, which swaync and mako draw and some daemons ignore.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============ DECISIONS ============ -->
+<section class="sec" id="decide">
+  <span class="label">Decisions</span>
+  <h2 class="big">What to choose, and my lean</h2>
+  <div class="qs">
+    <div class="card"><h3>Pick: which mix?</h3><p>You liked A and C, so 01+ mixes them. The share sheet covers "one file from another app", so this page mostly sees batches from the Photo Picker, often mixed with a document or two.</p><p class="lean"><b>Picked D, Grid.</b> Recent lives behind the header's history button. For a very large batch the grid could cap at a few rows with "+N more".</p></div>
+    <div class="card"><h3>Send: honest or signature?</h3><p>The Ledger is the safest at 500 files. The Dial is the most "ours", but it needs a list beside it to stay readable.</p><p class="lean"><b>Picked A, Ledger.</b> Still open: borrow the Dial's ring for the home tile's progress?</p></div>
+    <div class="card"><h3>Phone: how loud is an offer?</h3><p>The notification exists in every variant. The question is what the app adds when it's open. Android only lets calls and alarms launch full-screen from the background, so the Takeover shows while HyprMobile is open, and the notification opens it otherwise.</p><p class="lean"><b>Picked B, Takeover.</b></p></div>
+    <div class="card"><h3>Computer: popup or corner?</h3><p>A popup steals focus mid-typing. A corner card doesn't, and it doubles as the auto-accept "arrived" toast.</p><p class="lean"><b>Picked A, Popup.</b> It opens floating without taking keyboard focus, so typing isn't interrupted. Until hyprKvm exists, C's notification stands in.</p></div>
+    <div class="card"><h3>Previews in offers</h3><p>No thumbnails travel before acceptance, so offers show type tags. Adding small previews to the manifest is a protocol change and leaks content before consent.</p><p class="lean">Lean: keep it as drawn. Names and sizes are enough to decide.</p></div>
+    <div class="card"><h3>After it's done</h3><p>Received photos land in the gallery and other files in Download/HyprMobile. "Open" opens one file; for a batch it opens the folder or Photos.</p><p class="lean">Lean: done state stays until dismissed, then moves to History.</p></div>
+  </div>
+  <div class="card picks">
+    <dl id="picks"></dl>
+    <div style="display:grid;gap:8px;justify-items:end">
+      <button class="pill" id="copy">Copy picks</button>
+      <span class="label" id="copied">Paste them back into the chat</span>
+    </div>
+  </div>
+</section>
+
+</div>
+
+<script>
+"use strict";
+const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
+const RM=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmtB=b=>b<1e6?Math.round(b/1e3)+' KB':b<1e9?(b/1e6).toFixed(1)+' MB':(b/1e9).toFixed(2)+' GB';
+const fmtT=s=>{s=Math.max(0,Math.ceil(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};
+const pad2=n=>String(n).padStart(2,'0');
+const plural=(n,w)=>n+' '+w+(n===1?'':'s');
+let uidN=0;const uid=()=>'u'+(++uidN);
+const sum=l=>l.reduce((a,f)=>a+f.s,0);
+function kinds(l){const p=l.filter(f=>f.k==='img').length,v=l.filter(f=>f.k==='vid').length,d=l.length-p-v;return [p&&plural(p,'photo'),v&&plural(v,'video'),d&&plural(d,'file')].filter(Boolean).join(', ')}
+function headline(l){return l.every(f=>f.k==='img')?plural(l.length,'photo'):plural(l.length,'file')}
+function dest(l){const m=l.some(f=>f.k),o=l.some(f=>!f.k);return m&&o?'Gallery & Download/HyprMobile':m?'Gallery':'Download/HyprMobile'}
+
+const sv=(d,s=18)=>`<svg width="${s}" height="${s}" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+const I={
+  back:sv('<path d="M15 5l-7 7 7 7"/>'),
+  plus:sv('<path d="M12 5v14M5 12h14"/>'),
+  x:sv('<path d="M6 6l12 12M18 6L6 18"/>',14),
+  xl:sv('<path d="M6 6l12 12M18 6L6 18"/>',24),
+  check:sv('<path class="ck" d="M5 12.5l4.5 4.5L19 7.5"/>',14),
+  checkl:sv('<path class="ck" d="M5 12.5l4.5 4.5L19 7.5"/>',28),
+  photo:sv('<rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="9" cy="10" r="1.6"/><path d="M4 17l5-5 4 4 3-3 4 4"/>',22),
+  file:sv('<path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5"/>',22),
+  history:sv('<path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4v4h4"/><path d="M12 8v4l3 2"/>'),
+  monitor:sv('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/>',30),
+  monsm:sv('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/>',20),
+  phone:sv('<rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M11 18h2"/>',22),
+  up:sv('<path d="M12 19V5M6 11l6-6 6 6"/>',16),
+  down:sv('<path d="M12 5v14M6 13l6 6 6-6"/>',16),
+  chev:sv('<path d="M6 9l6 6 6-6"/>',14),
+  chevu:sv('<path d="M6 15l6-6 6 6"/>',14),
+  folder:sv('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',16),
+};
+const th=(f,c='')=>f.k?`<span class="th img ${c}" style="--a:${f.g[0]};--b:${f.g[1]}">${f.k==='vid'?`<i class="dur">${f.d}</i>`:''}</span>`:`<span class="th doc ${c}">${f.t}</span>`;
+const tag=(f,c='')=>`<span class="th doc ${c}">${f.t}</span>`; /* offers: no thumbnails on the wire */
+const head=(t,r='')=>`<div class="apphead"><button class="rb" aria-label="Back">${I.back}</button><span class="label">${t}</span>${r}</div>`;
+
+/* ---------- Sample data ---------- */
+const PHOTOS=[
+  {n:'PXL_20261204_181203.jpg',s:3.4e6,k:'img',t:'JPG',g:['#3a2f2a','#c78b5a']},
+  {n:'PXL_20261204_181207.jpg',s:3.1e6,k:'img',t:'JPG',g:['#1f2b38','#6d8fb0']},
+  {n:'PXL_20261205_093112.mp4',s:38.6e6,k:'vid',t:'MP4',d:'0:24',g:['#20261f','#7d9a6a']},
+  {n:'PXL_20261205_101544.jpg',s:2.8e6,k:'img',t:'JPG',g:['#2d1f2b','#b06d97']},
+  {n:'PXL_20261205_101552.jpg',s:2.6e6,k:'img',t:'JPG',g:['#262626','#a3a3a3']},
+  {n:'PXL_20261206_074410.jpg',s:4.0e6,k:'img',t:'JPG',g:['#382a1a','#d6a64e']},
+  {n:'PXL_20261206_074418.jpg',s:3.7e6,k:'img',t:'JPG',g:['#1a2d2b','#5fae9f']},
+];
+const DOCS=[
+  {n:'invoice-2026-11.pdf',s:184e3,t:'PDF'},
+  {n:'track-07-night-drive.flac',s:27.9e6,t:'FLAC'},
+  {n:'edge-kvm-notes.md',s:12e3,t:'MD'},
+  {n:'holiday-plan.odt',s:41e3,t:'ODT'},
+];
+const TX=[PHOTOS[0],PHOTOS[1],PHOTOS[2],PHOTOS[3],DOCS[0],DOCS[1]];
+const OFFER3=[{n:'screenshot-2026-12-06-0912.png',s:1.8e6,t:'PNG',k:'img',g:['#222','#555']},{n:'edge-kvm-0.9.0.tar.zst',s:14.2e6,t:'ZST'},{n:'quarterly-report.pdf',s:620e3,t:'PDF'}];
+const OFFER27=OFFER3.concat(Array.from({length:24},(_,i)=>({n:`scan-${pad2(i+1)}.jpg`,s:1.1e6+((i*37)%9)*1e5,t:'JPG',k:'img',g:['#222','#555']})));
+const PCOFFER=Array.from({length:12},(_,i)=>({n:`PXL_20261205_${101544+i*17}.jpg`,s:(2.4+((i*7)%10)/8)*1e6,t:'JPG',k:'img',g:['#222','#555']}));
+
+/* ---------- One animation clock; things off screen sleep ---------- */
+const loops=new Set();let last=performance.now();
+requestAnimationFrame(function frame(now){const dt=Math.min(.1,(now-last)/1000);last=now;loops.forEach(fn=>fn(dt));requestAnimationFrame(frame)});
+const io=new IntersectionObserver(es=>es.forEach(e=>{e.target._vis=e.isIntersecting;if(e.isIntersecting&&e.target._onshow)e.target._onshow()}),{threshold:.3});
+
+/* A transfer: bytes flow file by file at a jittery Wi-Fi speed */
+class Sim{
+  constructor(files,rate=1){this.src=files;this.rate=rate;this.reset()}
+  reset(){this.files=this.src.map(f=>({...f,got:0,wait:.22}));this.total=sum(this.files);this.speed=8e6;this.paused=false;this.done=false;this.t=0;this.samples=[];this.acc=0}
+  get got(){return this.files.reduce((a,f)=>a+f.got,0)}
+  get cur(){return this.files.findIndex(f=>f.got<f.s)}
+  get ndone(){return this.files.filter(f=>f.got>=f.s).length}
+  step(dt){
+    if(this.paused||this.done)return;
+    this.t+=dt;dt*=this.rate;
+    this.speed=Math.min(11.5e6,Math.max(4.5e6,this.speed+(Math.random()-.5)*7e6*dt+(this.t%5<.6?-3e6*dt:0)));
+    let budget=this.speed*dt;
+    for(const f of this.files){if(f.got>=f.s)continue;if(f.wait>0){f.wait-=dt;break}const take=Math.min(budget,f.s-f.got);f.got+=take;budget-=take;if(budget<=0)break}
+    this.acc+=dt;if(this.acc>.25){this.acc=0;this.samples.push(this.speed);if(this.samples.length>40)this.samples.shift()}
+    if(this.files.every(f=>f.got>=f.s))this.done=true;
+  }
+  left(){return (this.total-this.got)/this.speed/this.rate}
+}
+
+/* Writes the live numbers into whatever a variant drew. */
+function tick(r,sim){
+  const got=sim.got,p=sim.total?got/sim.total:0,ci=sim.cur;
+  const set=(sel,fn)=>r.querySelectorAll(sel).forEach(fn);
+  set('[data-pct]',e=>e.textContent=Math.floor(p*100)+'%');
+  set('[data-tbar]',e=>e.style.width=(p*100)+'%');
+  set('[data-got]',e=>e.textContent=fmtB(got)+' / '+fmtB(sim.total));
+  set('[data-gotn]',e=>e.textContent=(got/1e6).toFixed(1));
+  set('[data-spd]',e=>e.textContent=sim.paused?'Paused':fmtB(sim.speed*sim.rate)+'/s');
+  set('[data-left]',e=>e.textContent=sim.paused?'–':fmtT(sim.left())+' left');
+  set('[data-cur]',e=>{const f=sim.files[ci];if(f)e.textContent=f.n});
+  set('[data-count]',e=>e.textContent=sim.ndone+' / '+sim.files.length);
+  set('[data-nth]',e=>e.textContent=Math.min(sim.ndone+1,sim.files.length)+' of '+sim.files.length);
+  set('[data-ring]',e=>{const c=2*Math.PI*+e.getAttribute('r');e.style.strokeDasharray=c;e.style.strokeDashoffset=c*(1-p)});
+  set('[data-i]',e=>{
+    const i=+e.dataset.i,f=sim.files[i];if(!f)return;
+    const fp=f.got/f.s,st=fp>=1?'ok':i===ci?'on':'q';
+    if(e.dataset.st!==st){e.dataset.st=st;e.classList.remove('ok','on','q');e.classList.add(st);
+      const s=e.querySelector('.st');if(s)s.innerHTML=st==='ok'?(e.dataset.okt||I.check):st==='q'?(e.dataset.qt||'Queued'):''}
+    const b=e.querySelector('.bar i,b');if(b)b.style.width=(fp*100)+'%';
+    if(st==='on'){const s=e.querySelector('.st');if(s)s.textContent=e.dataset.ont?fmtB(f.got)+' / '+fmtB(f.s):Math.floor(fp*100)+'%'}
+  });
+}
+
+/* ---------- Picks ---------- */
+const GROUPS={pick:'Pick',send:'Send',askp:'Phone asks',askc:'Computer asks'};
+const NAMES={pick:{A:'Tray',B:'List',C:'Counter',D:'Grid',E:'Split',F:'Pile'},send:{A:'Ledger',B:'Dial',C:'Strip'},askp:{A:'Sheet',B:'Takeover',C:'Heads-up'},askc:{A:'Popup',B:'Corner card',C:'Notification'}};
+/* Answers from the chat: Pick D, Send A, Phone asks B, Computer asks A. */
+let picks={pick:'D',send:'A',askp:'B',askc:'A'};try{const v=localStorage.getItem('ft-picks2');if(v)picks=JSON.parse(v)||picks}catch{}
+function drawPicks(){
+  $$('[data-g]').forEach(el=>$('.pickbtn',el).classList.toggle('on',picks[el.dataset.g]===el.dataset.v));
+  $('#picks').innerHTML=Object.entries(GROUPS).map(([g,n])=>`<div><dt>${n}</dt><dd class="${picks[g]?'':'none'}">${picks[g]||'–'}<small>${picks[g]?NAMES[g][picks[g]]:'not picked'}</small></dd></div>`).join('');
+  $('#tally').innerHTML=`Picked <b>${Object.keys(picks).length}</b> / 4`;
+  try{localStorage.setItem('ft-picks2',JSON.stringify(picks))}catch{}
+}
+document.addEventListener('click',e=>{
+  const b=e.target.closest('.pickbtn');if(!b)return;
+  const el=b.closest('[data-g]'),g=el.dataset.g,v=el.dataset.v;
+  if(picks[g]===v)delete picks[g];else picks[g]=v;drawPicks();
+});
+$('#copy').addEventListener('click',()=>{
+  const t='File transfer UI picks: '+Object.entries(GROUPS).map(([g,n])=>`${n} ${picks[g]?picks[g]+' ('+NAMES[g][picks[g]]+')':'–'}`).join(', ');
+  const ok=()=>{$('#copied').textContent='Copied';setTimeout(()=>$('#copied').textContent='Paste them back into the chat',1800)};
+  try{navigator.clipboard.writeText(t).then(ok,()=>prompt('Copy this:',t))}catch{prompt('Copy this:',t)}
+});
+
+/* ============ 01 PICK ============ */
+const HIST=`<section class="card"><div class="ttl label"><span>Recent</span><span>${I.history}</span></div>
+  <div class="hrow">${I.up}<span>12 photos</span><span class="label">Yesterday</span></div>
+  <div class="hrow">${I.down}<span>edge-kvm-0.9.0.tar.zst</span><span class="label">Fri</span></div>
+  <div class="hrow">${I.up}<span>invoice-2026-10.pdf</span><span class="label">Nov 28</span></div></section>`;
+function sendPill(sel,o,label){
+  const n=sel.length;
+  return `<button class="pill wide sendp ${o.sending?'go':''}" data-act="send" ${!n||o.sending?'disabled':''}><span class="pfill"></span><span class="ptxt">${o.sending?'Sending 0%':label}</span></button>`;
+}
+const SEL={
+  A:(sel,fresh,o)=>{const n=sel.length;let k=0;return `${head('Files · Tera',`<button class="rb" aria-label="History">${I.history}</button>`)}
+  <div class="body">
+    <section class="card hero dots"><span class="label">Saves to ~/Downloads/hyprKvm</span><h1 class="display">Send</h1></section>
+    <div class="srcs">
+      <button class="card src" data-act="add" data-w="photos" ${o.sending?'disabled':''}>${I.photo}<span><b>Photos</b><span class="label">Photo picker</span></span></button>
+      <button class="card src" data-act="add" data-w="files" ${o.sending?'disabled':''}>${I.file}<span><b>Files</b><span class="label">Any app</span></span></button>
+    </div>
+    <section class="card">
+      <div class="ttl label"><span>Selection</span>${n&&!o.sending?`<button class="lnk" data-act="clear">Clear</button>`:''}</div>
+      ${n?`<div class="tstrip">${sel.map(f=>`<div class="tt ${fresh.has(f.id)?'in':''}" data-item="${f.id}" style="--d:${fresh.has(f.id)?(k++)*70:0}ms">${th(f,'lg')}${o.sending?'':`<button class="xb" data-act="rm" data-id="${f.id}" aria-label="Remove">${I.x}</button>`}</div>`).join('')}</div>
+      <div class="sum"><span class="display">${pad2(n)}</span><span class="label">${kinds(sel)} · ${fmtB(sum(sel))}</span></div>`
+      :`<div class="emptyt"><span class="label">Nothing picked</span><p class="muted">What you pick waits here until you send it.</p></div>`}
+    </section>
+    ${HIST}
+  </div>
+  <div class="dockb">${sendPill(sel,o,n?`Send ${n} to Tera`:'Send to Tera')}</div>`},
+
+  B:(sel,fresh,o)=>{const n=sel.length;let k=0;return `${head('Files · Tera',`<button class="rb" aria-label="History">${I.history}</button>`)}
+  <div class="body">
+    <div class="addrow">
+      <button class="pill ghost" data-act="add" data-w="photos" ${o.sending?'disabled':''}>${I.plus}Photos</button>
+      <button class="pill ghost" data-act="add" data-w="files" ${o.sending?'disabled':''}>${I.plus}Files</button>
+    </div>
+    ${n?`<section class="card"><div class="ttl label"><span>${n} selected</span>${o.sending?'':`<button class="lnk" data-act="clear">Clear</button>`}</div>
+      ${sel.map(f=>`<div class="lrow ${fresh.has(f.id)?'in sl':''}" data-item="${f.id}" style="--d:${fresh.has(f.id)?(k++)*60:0}ms">${th(f)}<span class="fm"><span class="fn">${esc(f.n)}</span><span class="label">${fmtB(f.s)}</span></span>${o.sending?'':`<button class="xr" data-act="rm" data-id="${f.id}" aria-label="Remove">${I.x}</button>`}</div>`).join('')}
+    </section>`
+    :`<section class="card hero dots"><span class="label">Saves to ~/Downloads/hyprKvm</span><h1 class="display">Empty</h1><p class="muted">Add photos or files. They go as one batch, and you can cancel at any point.</p></section>`}
+    ${HIST}
+  </div>
+  ${n?`<div class="dockbar ${o.wasEmpty?'rise':''}"><div><span class="display">${pad2(n)}</span><span class="label">${fmtB(sum(sel))}</span></div><div style="flex:none;min-width:150px;display:flex">${sendPill(sel,o,'Send')}</div></div>`:''}`},
+
+  C:(sel,fresh,o)=>{const n=sel.length;let k=0;return `${head('Files · Tera',`<button class="rb" aria-label="History">${I.history}</button>`)}
+  <div class="body">
+    <section class="card hero dots ctr"><span class="label">Selected</span><b class="display big ${o.bump?'bump':''}">${pad2(n)}</b><span class="label">${n?kinds(sel)+' · '+fmtB(sum(sel)):'Tap + to pick'}</span></section>
+    ${n?`<div class="cgrid">${sel.map(f=>`<button class="gt ${fresh.has(f.id)?'in':''}" data-act="${o.sending?'':'rm'}" data-id="${f.id}" data-item="${f.id}" style="--d:${fresh.has(f.id)?(k++)*70:0}ms" aria-label="Remove ${esc(f.n)}">${th(f,'fill')}<i class="gck">${I.check}</i><span class="gn">${esc(f.n)}</span></button>`).join('')}</div>
+    <p class="muted">Tap a tile to take it out.</p>`
+    :`<div class="cgrid">${'<span class="gt ghost"></span>'.repeat(6)}</div>`}
+  </div>
+  ${o.fabOpen?'<div class="fabscrim" data-act="fab"></div>':''}
+  <div class="dockc">
+    <div class="fab ${o.fabOpen?'open':''}">
+      <div class="opts"><button class="pill sm" data-act="add" data-w="photos">${I.photo}Photos</button><button class="pill sm" data-act="add" data-w="files">${I.file}Files</button></div>
+      <button class="rbig" data-act="fab" aria-label="Add" ${o.sending?'disabled':''}>${I.plus}</button>
+    </div>
+    ${sendPill(sel,o,n?`Send ${n} to Tera`:'Send to Tera')}
+  </div>`},
+
+  D:(sel,fresh,o)=>{const n=sel.length;let k=0;return `${head('Files · Tera',`<button class="rb" aria-label="History">${I.history}</button>`)}
+  <div class="body">
+    <section class="card hero dots ctr mini"><div class="ttl label" style="margin:0"><span>Selected</span><span>${n?fmtB(sum(sel)):'To Tera'}</span></div>
+      <b class="display big ${o.bump?'bump':''}">${pad2(n)}</b><span class="label">${n?kinds(sel):'Nothing yet'}</span></section>
+    <div class="srcs slim">
+      <button class="card src" data-act="add" data-w="photos" ${o.sending?'disabled':''}>${I.photo}<span><b>Photos</b></span></button>
+      <button class="card src" data-act="add" data-w="files" ${o.sending?'disabled':''}>${I.file}<span><b>Files</b></span></button>
+    </div>
+    ${n?`<div class="ttl label" style="margin:4px 2px 0"><span>Tap to take out</span>${o.sending?'':`<button class="lnk" data-act="clear">Clear</button>`}</div>
+    <div class="cgrid">${sel.map(f=>`<button class="gt ${fresh.has(f.id)?'in':''}" data-act="${o.sending?'':'rm'}" data-id="${f.id}" data-item="${f.id}" style="--d:${fresh.has(f.id)?(k++)*70:0}ms" aria-label="Remove ${esc(f.n)}">${th(f,'fill')}<i class="gck">${I.check}</i><span class="gn">${esc(f.n)}</span></button>`).join('')}</div>`
+    :`<div class="cgrid">${'<span class="gt ghost"></span>'.repeat(6)}</div>`}
+  </div>
+  <div class="dockb">${sendPill(sel,o,n?`Send ${n} to Tera`:'Send to Tera')}</div>`},
+
+  E:(sel,fresh,o)=>{const n=sel.length;let k=0;
+    const ph=sel.filter(f=>f.k),fl=sel.filter(f=>!f.k);
+    const tile=(w,icon,label,l,hint)=>`<button class="card src cnt" data-act="add" data-w="${w}" ${o.sending?'disabled':''}><span class="srct">${icon}<span class="label">${l.length?fmtB(sum(l)):hint}</span></span><b class="display ${l.length?'':'z'} ${o.bumpW===w?'bmp':''}">${pad2(l.length)}</b><span class="srcl"><b>${label}</b>${I.plus}</span></button>`;
+    return `${head('Files · Tera',`<button class="rb" aria-label="History">${I.history}</button>`)}
+  <div class="body">
+    <div class="srcs">${tile('photos',I.photo,'Photos',ph,'Photo picker')}${tile('files',I.file,'Files',fl,'Any app')}</div>
+    <section class="card">
+      <div class="ttl label"><span>Selection</span>${n&&!o.sending?`<button class="lnk" data-act="clear">Clear</button>`:''}</div>
+      ${n?`<div class="tstrip">${sel.map(f=>`<div class="tt ${fresh.has(f.id)?'in':''}" data-item="${f.id}" style="--d:${fresh.has(f.id)?(k++)*70:0}ms">${th(f,'lg')}${o.sending?'':`<button class="xb" data-act="rm" data-id="${f.id}" aria-label="Remove">${I.x}</button>`}</div>`).join('')}</div>`
+      :`<div class="emptyt"><span class="label">Nothing picked</span><p class="muted">Tap a tile to add. Each one counts its own.</p></div>`}
+    </section>
+    ${HIST}
+  </div>
+  <div class="dockb">${sendPill(sel,o,n?`Send ${n} · ${fmtB(sum(sel))}`:'Send to Tera')}</div>`},
+
+  F:(sel,fresh,o)=>{const n=sel.length;let k=0;
+    const P=[[12,12,11],[-10,8,-9],[7,4,6],[0,0,-3]],top=sel.slice(-4);
+    const pile=n?top.map((f,i)=>{const [x,y,r]=P[4-top.length+i];return `<span class="pl ${fresh.has(f.id)?'drop':''}" data-item="${f.id}" style="--x:${x}px;--y:${y}px;--r:${r}deg;--d:${fresh.has(f.id)?(k++)*90:0}ms">${th(f,'fill')}</span>`}).join('')
+      :P.slice(1).map(([x,y,r])=>`<span class="pl empty" style="--x:${x}px;--y:${y}px;--r:${r}deg"></span>`).join('');
+    k=0;
+    const grid=sel.map(f=>`<button class="gt ${o.reviewNew?'in':''}" data-act="rm" data-id="${f.id}" data-item="${f.id}" style="--d:${o.reviewNew?(k++)*40:0}ms" aria-label="Remove ${esc(f.n)}">${th(f,'fill')}<i class="gck">${I.check}</i><span class="gn">${esc(f.n)}</span></button>`).join('');
+    const na=o.reviewNew?'':' style="animation:none"';
+    return `${head('Files · Tera',`<button class="rb" aria-label="History">${I.history}</button>`)}
+  <div class="body">
+    <section class="card hero dots pilehero"><div><span class="label">Selected</span><b class="display big ${o.bump?'bmp':''}">${pad2(n)}</b><span class="label">${n?kinds(sel)+' · '+fmtB(sum(sel)):'Nothing yet'}</span>
+      ${n&&!o.sending?`<button class="lnk" data-act="review" style="margin-top:10px">Review</button>`:''}</div>
+      <button class="pile" data-act="${n&&!o.sending?'review':''}" ${n&&!o.sending?'':'disabled'} aria-label="Review selection">${pile}</button></section>
+    <div class="srcs">
+      <button class="card src" data-act="add" data-w="photos" ${o.sending?'disabled':''}>${I.photo}<span><b>Photos</b><span class="label">Photo picker</span></span></button>
+      <button class="card src" data-act="add" data-w="files" ${o.sending?'disabled':''}>${I.file}<span><b>Files</b><span class="label">Any app</span></span></button>
+    </div>
+    ${HIST}
+  </div>
+  <div class="dockb">${sendPill(sel,o,n?`Send ${n} to Tera`:'Send to Tera')}</div>
+  ${o.review&&n?`<div class="scrim2" data-act="review"${na}></div><div class="sheet rsheet"${na}><div class="grab"></div>
+    <div class="ttl label"><span>${n} selected · ${fmtB(sum(sel))}</span><button class="lnk" data-act="clear">Clear</button></div>
+    <div class="oscroll"><div class="cgrid">${grid}</div></div>
+    <p class="muted">Tap a tile to take it out.</p>
+    <button class="pill wide" data-act="review">Done</button></div>`:''}`},
+};
+function selVariant(root,kind){
+  const app=$('.app',root);let sel=[],pi=0,di=0,fresh=new Set(),sending=false,fabOpen=false,wasEmpty=false,bump=false,bumpW='',review=false,reviewNew=false;
+  const draw=()=>{if(!sel.length)review=false;app.innerHTML=SEL[kind](sel,fresh,{sending,fabOpen,wasEmpty,bump,bumpW,review,reviewNew});fresh.clear();wasEmpty=false;bump=false;bumpW='';reviewNew=false};
+  const seed=()=>{sel=[];pi=0;di=0;sending=false;fabOpen=false;review=false;for(let i=0;i<2;i++)sel.push({...PHOTOS[pi++],id:uid()});sel.push({...DOCS[di++],id:uid()})};
+  function add(w){
+    wasEmpty=!sel.length;bump=true;bumpW=w;
+    const n=w==='photos'?3:1;let lastId;
+    for(let i=0;i<n;i++){const f=w==='photos'?PHOTOS[pi++%PHOTOS.length]:DOCS[di++%DOCS.length];const it={...f,id:uid()};sel.push(it);fresh.add(it.id);lastId=it.id}
+    fabOpen=false;draw();
+    const strip=$('.tstrip',app);if(strip)strip.scrollTo({left:strip.scrollWidth,behavior:RM?'auto':'smooth'});
+    const body=$('.body',app);if(!body)return;
+    if(kind==='B'||kind==='C')body.scrollTo({top:body.scrollHeight,behavior:RM?'auto':'smooth'});
+    else if(kind==='D'){const it=app.querySelector(`[data-item="${lastId}"]`);if(it){const d=it.getBoundingClientRect().bottom-body.getBoundingClientRect().bottom+96;if(d>0)body.scrollBy({top:d,behavior:RM?'auto':'smooth'})}}
+  }
+  function remove(id){
+    app.querySelectorAll(`[data-item="${id}"]`).forEach(el=>el.classList.add('out'));
+    const f=sel.find(x=>x.id===id);
+    setTimeout(()=>{sel=sel.filter(x=>x.id!==id);bump=true;bumpW=f&&f.k?'photos':'files';draw()},RM?0:190);
+  }
+  function send(){
+    if(!sel.length||sending)return;sending=true;fabOpen=false;review=false;draw();
+    const sim=new Sim(sel,3.5);
+    const fn=dt=>{if(!root._vis)return;sim.step(dt);const p=sim.got/sim.total;const pb=$('.sendp',app);
+      if(pb){pb.style.setProperty('--p',(p*100)+'%');$('.ptxt',pb).innerHTML=sim.done?`${I.check} Sent to Tera`:'Sending '+Math.floor(p*100)+'%';if(sim.done)pb.classList.add('drawn')}
+      if(sim.done){loops.delete(fn);setTimeout(()=>{sending=false;sel=[];draw()},1300)}};
+    loops.add(fn);
+  }
+  app.addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(!b||!b.dataset.act)return;const a=b.dataset.act;
+    if(a==='add')add(b.dataset.w);else if(a==='rm')remove(b.dataset.id);else if(a==='clear'){sel=[];draw()}
+    else if(a==='fab'){fabOpen=!fabOpen;draw()}else if(a==='review'){review=!review&&sel.length>0;reviewNew=review;draw()}else if(a==='send')send()});
+  $('[data-act="reset"]',root).addEventListener('click',()=>{seed();draw()});
+  io.observe(root);seed();draw();
+}
+$$('[data-sel]').forEach(el=>selVariant(el,el.dataset.sel));
+
+/* ============ 02 SEND ============ */
+function rowsLedger(files){return files.map((f,i)=>`<div class="frow q" data-i="${i}">${th(f)}<div class="fm"><span class="fn">${esc(f.n)}</span><div class="bar sm"><i></i></div></div><span class="st label">Queued</span></div>`).join('')}
+function doneHero(sim,word='Done',to='Sent to Tera'){return `<section class="card hero dots donehero done-in"><span class="label row"><span class="dot on"></span>${to}</span><h1 class="display">${word}</h1><span class="label">${headline(sim.files)} · ${fmtB(sim.total)} · ${fmtT(sim.t)}</span></section>`}
+function cancelHero(sim){const n=sim.ndone;return `<section class="card hero dots donehero done-in"><span class="label row"><span class="dot"></span>Cancelled</span><h1 class="display">Stopped</h1><span class="label">${n} of ${sim.files.length} arrived · the rest were discarded</span></section>`}
+
+/* Dial geometry: each file gets an arc sized by its bytes */
+function dialPlan(files){
+  const N=96,F=files.length,avail=N-F,tot=sum(files);
+  let arcs=files.map(f=>Math.max(3,Math.round(avail*f.s/tot)));
+  let diff=avail-arcs.reduce((a,b)=>a+b,0);
+  while(diff!==0){const i=arcs.indexOf(Math.max(...arcs));arcs[i]+=Math.sign(diff);diff-=Math.sign(diff)}
+  const dots=[];let pos=0;
+  arcs.forEach((m,fi)=>{for(let j=0;j<m;j++){const a=(pos+j+.5)/N*Math.PI*2-Math.PI/2;dots.push({fi,j,m,x:136+122*Math.cos(a),y:136+122*Math.sin(a)})}pos+=m+1});
+  return dots;
+}
+const TXV={
+  A:{build:(sim,ph)=>ph==='done'||ph==='cancel'?`${head('Files · Tera')}<div class="body">${ph==='done'?doneHero(sim):cancelHero(sim)}
+      <section class="card"><div class="ttl label"><span>Files</span><span>${sim.ndone} / ${sim.files.length}</span></div>${sim.files.map((f,i)=>`<div class="frow ${f.got>=f.s?'ok':'q'} fu" style="--d:${i*50}ms">${th(f)}<div class="fm"><span class="fn">${esc(f.n)}</span><span class="label">${fmtB(f.s)}</span></div><span class="st label">${f.got>=f.s?I.check:'–'}</span></div>`).join('')}</section></div>
+      <div class="dockb"><button class="pill ghost" data-act="replay">Send more</button><button class="pill" data-act="replay">Close</button></div>`
+    :`${head('Files · Tera')}<div class="body">
+      <section class="card hero dots tx"><span class="label row">${ph==='ask'?'<span class="dot blink"></span>Waiting for Tera':`<span class="dot ${sim.paused?'':'blink'}"></span>${sim.paused?'Paused':'Sending to Tera'}`}</span>
+        <h1 class="display pct" data-pct>0%</h1><div class="bar big"><i data-tbar></i></div>
+        <div class="meta3 label"><b data-got>0 KB / ${fmtB(sim.total)}</b><span data-spd>–</span><span data-left>–</span></div></section>
+      <section class="card"><div class="ttl label"><span>Files</span><span data-count>0 / ${sim.files.length}</span></div>${rowsLedger(sim.files)}</section></div>
+      <div class="dockb"><button class="pill danger" data-act="cancel">Cancel</button></div>`},
+  B:{build:(sim,ph,v)=>{
+      if(ph==='done'||ph==='cancel')return `${head('Files · Tera')}<div class="body">${ph==='done'?doneHero(sim):cancelHero(sim)}${HIST}</div><div class="dockb"><button class="pill ghost" data-act="replay">Send more</button><button class="pill" data-act="replay">Close</button></div>`;
+      v.plan=v.plan||dialPlan(sim.files);
+      return `${head('Files · Tera')}<div class="body">
+      <div class="dialwrap"><svg viewBox="0 0 272 272">${v.plan.map((d,k)=>`<circle cx="${d.x.toFixed(1)}" cy="${d.y.toFixed(1)}" r="3.6" data-k="${k}"/>`).join('')}</svg>
+        <div class="dialc"><span class="label" data-state>${ph==='ask'?'Waiting for Tera':sim.paused?'Paused':'Sending'}</span><b class="display" data-pct>0%</b><span class="label" data-nth>1 of ${sim.files.length}</span></div></div>
+      <section class="card curcard" data-curcard></section>
+      <div class="legend">${sim.files.map((f,i)=>`<span class="lg" data-lg="${i}"><span class="dot"></span><span>${esc(f.n)}</span></span>`).join('')}</div>
+      <div class="meta3 label" style="justify-content:center;gap:18px"><span data-spd>–</span><span data-left>–</span></div></div>
+      <div class="dockb"><button class="pill danger" data-act="cancel">Cancel</button></div>`},
+    tick:(app,sim,v)=>{
+      const ci=sim.cur,svg=$('.dialwrap svg',app);if(!svg)return;
+      const lit=sim.files.map(f=>f.got/f.s);
+      svg.querySelectorAll('circle').forEach(c=>{const d=v.plan[+c.dataset.k],fp=lit[d.fi],on=Math.floor(d.m*fp+1e-9);
+        const cls=fp>=1?'dn':d.j<on?'l':(d.fi===ci&&d.j===on?'h':d.fi===ci?'a':'');if(c.getAttribute('class')!==cls)c.setAttribute('class',cls)});
+      $$('[data-lg]',app).forEach(e=>{const i=+e.dataset.lg;e.className='lg '+(lit[i]>=1?'ok':i===ci?'on':'')});
+      const cc=$('[data-curcard]',app);
+      if(cc&&cc.dataset.f!==String(ci)&&ci>=0){cc.dataset.f=ci;const f=sim.files[ci];
+        cc.innerHTML=`<span class="fu">${th(f)}</span><div class="fm fu" data-i="${ci}" data-ont="1"><span class="fn">${esc(f.n)}</span><div class="bar"><i></i></div><div class="meta3 label"><span class="st"></span><span>${f.k==='vid'?'Video':f.k?'Photo':f.t}</span></div></div>`}
+    }},
+  C:{build:(sim,ph,v)=>{
+      if(ph==='done'||ph==='cancel')return `${head('Files · Tera')}<div class="body">${ph==='done'?doneHero(sim):cancelHero(sim)}
+        <section class="card"><div class="segstrip">${sim.files.map(f=>`<i class="${f.got>=f.s?'ok':''}" style="flex:${Math.max(f.s,sim.total*.035)}"><b style="width:${f.got/f.s*100}%"></b></i>`).join('')}</div></section>${HIST}</div>
+        <div class="dockb"><button class="pill ghost" data-act="replay">Send more</button><button class="pill" data-act="replay">Close</button></div>`;
+      return `${head('Files · Tera')}<div class="body">
+      <section class="card hero tx"><div class="ttl label" style="margin:0"><span>${ph==='ask'?'<span class="dot blink"></span>Waiting for Tera':`<span class="dot ${sim.paused?'':'blink'}"></span>${sim.paused?'Paused':'To Tera'}`}</span><span data-left>–</span></div>
+        <div class="bignum"><b class="display" data-gotn>0.0</b><span class="label">of ${fmtB(sim.total)}</span></div>
+        <div class="segstrip">${sim.files.map((f,i)=>`<i data-i="${i}" style="flex:${Math.max(f.s,sim.total*.035)}"><b></b></i>`).join('')}</div>
+        <div class="spark"><svg viewBox="0 0 ${28*7} ${6*7}" data-spark>${Array.from({length:28*6},(_,k)=>`<circle cx="${(k%28)*7+3.5}" cy="${Math.floor(k/28)*7+3.5}" r="2.2"/>`).join('')}</svg><span class="label" data-spd>–</span></div></section>
+      <section class="card"><div class="ttl label"><span>Files</span><span data-count>0 / ${sim.files.length}</span></div>
+        ${sim.files.map((f,i)=>`<div class="srow q" data-i="${i}" data-qt="${fmtB(f.s)}"><span class="label n">${pad2(i+1)}</span><span class="fn">${esc(f.n)}</span><span class="st label">${fmtB(f.s)}</span></div>`).join('')}</section></div>
+      <div class="dockb"><button class="pill danger" data-act="cancel">Cancel</button></div>`},
+    tick:(app,sim)=>{
+      const svg=$('[data-spark]',app);if(!svg)return;
+      const s=sim.samples.slice(-28),cs=svg.querySelectorAll('circle');
+      cs.forEach((c,k)=>{const col=k%28,row=Math.floor(k/28),idx=col-(28-s.length);const val=idx>=0?s[idx]:0;
+        const lv=Math.round(val/12e6*6);const on=6-row<=lv;const cls=on?(idx===s.length-1?'t':'l'):'';if(c.getAttribute('class')!==cls)c.setAttribute('class',cls)});
+    }},
+};
+function txVariant(root,kind){
+  const app=$('.app',root),R=TXV[kind];let sim,ph,askT,v,started=false;
+  const build=()=>{app.innerHTML=R.build(sim,ph,v);if(ph==='send'||ph==='ask'){tick(app,sim);R.tick&&R.tick(app,sim,v)}};
+  const reset=()=>{sim=new Sim(TX);ph='ask';askT=0;v={};build();$('[data-act="pause"]',root).textContent='Pause'};
+  loops.add(dt=>{
+    if(!started||!root._vis)return;
+    if(ph==='ask'){askT+=dt;if(askT>1.2){ph='send';build()}return}
+    if(ph!=='send')return;
+    sim.step(dt);tick(app,sim);R.tick&&R.tick(app,sim,v);
+    if(sim.done){ph='fin';setTimeout(()=>{ph='done';build()},700)}
+  });
+  root._onshow=()=>{started=true};
+  app.addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(!b)return;
+    if(b.dataset.act==='cancel'){ph='cancel';build()}else if(b.dataset.act==='replay')reset()});
+  $('[data-act="replay"]',root).addEventListener('click',reset);
+  $('[data-act="pause"]',root).addEventListener('click',e=>{if(ph!=='send')return;sim.paused=!sim.paused;e.target.textContent=sim.paused?'Resume':'Pause';build()});
+  io.observe(root);reset();
+}
+$$('[data-tx]').forEach(el=>txVariant(el,el.dataset.tx));
+
+/* ============ 03 PHONE ASKS ============ */
+const FILESPAGE=`${head('Files · Tera',`<button class="rb" aria-label="History">${I.history}</button>`)}<div class="body bgpage">
+  <section class="card hero dots"><span class="label">Saves to ~/Downloads/hyprKvm</span><h1 class="display">Send</h1></section>
+  <div class="srcs"><div class="card src">${I.photo}<span><b>Photos</b><span class="label">Photo picker</span></span></div><div class="card src">${I.file}<span><b>Files</b><span class="label">Any app</span></span></div></div>${HIST}</div>`;
+function offerList(list,expanded,max){
+  const lim=expanded?Math.min(20,list.length):Math.min(max,list.length),rest=list.length-lim;
+  return `<ul class="olist">${list.slice(0,lim).map(f=>`<li>${tag(f)}<span>${esc(f.n)}</span><span class="label">${fmtB(f.s)}</span></li>`).join('')}</ul>
+  ${rest>0?(expanded?`<span class="label" style="padding-top:6px">+${rest} more</span>`:`<button class="more" data-act="expand">+${rest} more ${I.chev}</button>`):''}`;
+}
+const ASKV={
+  A:(s,sim)=>{
+    if(s.ph==='declined'||s.ph==='timeout'||s.ph==='closed')return FILESPAGE+(s.ph==='closed'?'':`<div class="toastp">${s.ph==='timeout'?'No answer · offer expired':'Declined · Tera was told'}</div>`);
+    const L=s.list;
+    if(s.bg)return FILESPAGE+`<div class="toastp">${s.ph==='done'?`${headline(L)} saved · ${dest(L)}`:'Still receiving · see the notification'}</div>`;
+    if(s.ph==='offer')return `${FILESPAGE}<div class="scrim2"></div><div class="sheet">
+      <div class="grab"></div><div class="drain"><i data-drain></i></div>
+      <div class="ttl label" style="margin:0"><span><span class="dot live"></span>Incoming · Tera</span><span data-cd>${fmtT(s.left)}</span></div>
+      <div class="ohead"><h2 class="display">${headline(L)}</h2><span class="label">${fmtB(sum(L))} · ${dest(L)}</span></div>
+      <div class="oscroll">${offerList(L,s.expanded,3)}</div>
+      <label class="swrow"><span>Always accept from Tera</span><input class="switch" type="checkbox" ${s.always?'checked':''} data-act="always"></label>
+      <div class="btns2"><button class="pill ghost" data-act="decline">Decline</button><button class="pill" data-act="accept">Accept</button></div></div>`;
+    return `${FILESPAGE}<div class="scrim2"></div><div class="sheet" style="animation:none">
+      <div class="grab"></div>
+      ${s.ph==='done'?`<div class="done-in" style="display:grid;gap:12px"><span class="label"><span class="dot on" style="margin-right:8px"></span>From Tera</span><h2 class="display" style="font-size:52px">Saved</h2><span class="label">${headline(L)} · ${fmtB(sum(L))} · ${dest(L)}</span>
+        <div class="btns2"><button class="pill ghost" data-act="close">Close</button><button class="pill" data-act="close">Open</button></div></div>`
+      :`<div class="fu" style="display:grid;gap:12px"><div class="ttl label" style="margin:0"><span><span class="dot blink"></span>Receiving from Tera</span><span data-left>–</span></div>
+        <h2 class="display" data-pct style="font-size:52px">0%</h2><div class="bar big"><i data-tbar></i></div>
+        <div class="meta3 label"><b data-got>–</b><span data-spd>–</span></div>
+        <span class="muted" data-cur></span>
+        <div class="btns2"><button class="pill danger" data-act="decline">Cancel</button><button class="pill ghost" data-act="close">Hide</button></div></div>`}</div>`;
+  },
+  B:(s,sim)=>{
+    const L=s.list;
+    if(s.ph==='declined'||s.ph==='timeout'||s.ph==='closed')return FILESPAGE+(s.ph==='closed'?'':`<div class="toastp">${s.ph==='timeout'?'No answer · offer expired':'Declined · Tera was told'}</div>`);
+    if(s.bg)return FILESPAGE+`<div class="toastp">${s.ph==='done'?`${headline(L)} saved · ${dest(L)}`:'Still receiving · see the notification'}</div>`;
+    const ring=s.ph!=='offer';
+    return `<div class="take dots" style="background-color:var(--black)">
+      <span class="label">${s.ph==='offer'?'<span class="dot live" style="margin-right:8px"></span>Incoming files':s.ph==='done'?'Saved':'<span class="dot blink" style="margin-right:8px"></span>Receiving'}</span>
+      <div class="ripwrap">${ring?`<svg class="ring" viewBox="0 0 150 150"><circle cx="75" cy="75" r="68" stroke="#262626"/><circle cx="75" cy="75" r="68" stroke="#fff" data-ring ${s.ph==='done'?'style="stroke-dasharray:428;stroke-dashoffset:0"':''}/></svg>`:'<span class="rp"></span><span class="rp"></span><span class="rp"></span>'}
+        <span class="core ${s.ph==='done'?'drawn':''}">${s.ph==='done'?I.checkl:I.monitor}</span></div>
+      <h2 class="display">${s.ph==='recv'?'<span data-pct>0%</span>':'Tera'}</h2>
+      <p>${s.ph==='offer'?`wants to send you <b>${headline(L)}</b> · ${fmtB(sum(L))}`:s.ph==='done'?`${headline(L)} saved to ${dest(L)}`:`<span data-cur></span>`}</p>
+      ${s.ph==='recv'?`<span class="label"><span data-got></span> · <span data-left></span></span>`:''}
+      ${s.ph==='offer'?(s.expanded?`<div class="card listcard">${offerList(L,true,20)}</div>`:`<button class="more" data-act="expand" style="align-self:center">Show files ${I.chev}</button>`):''}
+      ${s.ph==='offer'?`<div class="callbtns"><div><button class="cb" data-act="decline" aria-label="Decline">${I.xl}</button><span class="label">Decline</span></div><div><button class="cb acc" data-act="accept" aria-label="Accept">${sv('<path d="M5 12.5l4.5 4.5L19 7.5"/>',28)}</button><span class="label">Accept</span></div></div>
+        <span class="label" style="font-size:10px">Declines itself in <span data-cd>${fmtT(s.left)}</span></span>`
+      :s.ph==='done'?`<div class="btns2" style="width:100%;margin-top:auto"><button class="pill ghost" data-act="close">Close</button><button class="pill" data-act="close">Open</button></div>`
+      :`<div class="btns2" style="width:100%;margin-top:auto"><button class="pill danger" data-act="decline">Cancel</button><button class="pill ghost" data-act="close">Background</button></div>`}
+    </div>`;
+  },
+  C:(s,sim)=>{
+    const L=s.list,first=L[0].n;
+    let hun='';
+    if(s.ph==='offer'&&s.hun)hun=`<div class="hun"><div class="hh"><span class="appic">H</span>HyprMobile · now</div><b>Tera wants to send ${headline(L)}</b><div class="tx2">${fmtB(sum(L))} · ${esc(first)}${L.length>1?` and ${L.length-1} more`:''}</div><div class="hact"><button data-act="accept">Accept</button><button data-act="decline">Decline</button><button data-act="always-accept">Always accept</button></div></div>`;
+    if(s.ph==='recv'&&s.hun)hun=`<div class="hun" style="animation:none"><div class="hh"><span class="appic">H</span>HyprMobile · <span data-pct>0%</span></div><b>Receiving ${headline(L)} from Tera</b><div class="abar"><i data-tbar></i></div><div class="hact"><button data-act="decline">Cancel</button></div></div>`;
+    if(s.ph==='done'&&s.hun)hun=`<div class="hun" style="animation:none"><div class="hh"><span class="appic">H</span>HyprMobile · now</div><b>${headline(L)} saved</b><div class="tx2">${dest(L)}</div><div class="hact"><button data-act="close">Open</button><button data-act="close">Share</button></div></div>`;
+    let card='';
+    if(s.ph==='offer')card=`<section class="card offercard"><div class="who"><span class="ic">${I.monsm}</span><div><b>Tera wants to send ${headline(L)}</b><span class="label">${fmtB(sum(L))} · <span data-cd>${fmtT(s.left)}</span></span></div></div>${offerList(L,s.expanded,3)}
+      <div class="btns2"><button class="pill ghost" data-act="decline">Decline</button><button class="pill" data-act="accept">Accept</button></div></section>`;
+    else if(s.ph==='recv')card=`<section class="card fu"><div class="ttl label"><span><span class="dot blink"></span>From Tera</span><span data-left>–</span></div><div class="fm"><span class="fn" data-cur></span><div class="bar"><i data-tbar></i></div><div class="meta3 label"><b data-got></b><span data-spd></span></div></div></section>`;
+    else if(s.ph==='done')card=`<section class="card fu drawn"><div class="ttl label"><span><span class="dot on"></span>From Tera</span><span>now</span></div><div class="hrow" style="padding:0">${I.down}<span>${headline(L)} · ${fmtB(sum(L))}</span><span class="label">Saved</span></div></section>`;
+    else if(s.ph!=='closed')card=`<div class="toastp" style="bottom:auto;top:12px">${s.ph==='timeout'?'No answer · offer expired':'Declined · Tera was told'}</div>`;
+    return `${head('Files · Tera',`<button class="rb" aria-label="History">${I.history}</button>`)}<div class="body">${card}
+      <section class="card hero dots"><span class="label">Saves to ~/Downloads/hyprKvm</span><h1 class="display">Send</h1></section>
+      <div class="srcs"><div class="card src">${I.photo}<span><b>Photos</b><span class="label">Photo picker</span></span></div><div class="card src">${I.file}<span><b>Files</b><span class="label">Any app</span></span></div></div>${HIST}</div>${hun}`;
+  },
+};
+
+/* Offer life cycle shared by phone and computer variants */
+function offerFlow(root,render,target,{base,many=null}){
+  const st={ph:'offer',left:120,expanded:false,always:false,list:base,hun:true,auto:false,bg:false};let sim=null,secAcc=0,started=false;
+  const draw=()=>{target.innerHTML=render(st,sim);if(sim&&st.ph==='recv')tick(target,sim);const d=$('[data-drain]',target);if(d)d.style.width=(st.left/120*100)+'%'};
+  const offer=()=>{Object.assign(st,{ph:st.auto?'recv':'offer',left:120,expanded:false,hun:true,bg:false,hunT:0});sim=st.auto?new Sim(st.list,1.6):null;draw()};
+  const accept=()=>{st.ph='recv';st.hun=true;sim=new Sim(st.list,1.6);draw()};
+  loops.add(dt=>{
+    if(!started||!root._vis)return;
+    if(st.ph==='offer'&&render===ASKV.C&&st.hun){st.hunT=(st.hunT||0)+dt;if(st.hunT>7){st.hun=false;const h=$('.hun',target);if(h){h.style.transition='transform .45s cubic-bezier(.4,0,1,1)';h.style.transform='translateY(-130%)'}}}
+    if(st.ph==='offer'){secAcc+=dt;if(secAcc>=1){secAcc=0;st.left--;$$('[data-cd]',target).forEach(e=>e.textContent=fmtT(st.left));const d=$('[data-drain]',target);if(d)d.style.width=(st.left/120*100)+'%';if(st.left<=0){st.ph='timeout';draw()}}}
+    if(st.ph==='recv'&&sim){sim.step(dt);tick(target,sim);if(sim.done){st.ph='done';setTimeout(draw,500)}}
+  });
+  root._onshow=()=>{if(!started){started=true;offer()}};
+  target.addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(!b)return;const a=b.dataset.act;
+    if(a==='accept')accept();
+    else if(a==='always-accept'){st.always=true;accept()}
+    else if(a==='decline'){st.ph=st.ph==='recv'?'closed':'declined';draw()}
+    else if(a==='expand'){st.expanded=true;draw()}
+    else if(a==='always'){st.always=b.checked}
+    else if(a==='close'){if(st.ph==='recv')st.bg=true;else st.ph='closed';draw()}
+  });
+  $('[data-act="replay"]',root).addEventListener('click',()=>{started=true;offer()});
+  if(many){
+    const c3=$('[data-act="n3"]',root),c27=$('[data-act="n27"]',root);
+    c3.addEventListener('click',()=>{st.list=base;c3.classList.add('on');c27.classList.remove('on');started=true;offer()});
+    c27.addEventListener('click',()=>{st.list=many;c27.classList.add('on');c3.classList.remove('on');started=true;offer()});
+  }
+  const ca=$('[data-act="ask"]',root),cu=$('[data-act="auto"]',root);
+  if(ca){ca.addEventListener('click',()=>{st.auto=false;ca.classList.add('on');cu.classList.remove('on');started=true;offer()});
+    cu.addEventListener('click',()=>{st.auto=true;cu.classList.add('on');ca.classList.remove('on');started=true;offer()})}
+  io.observe(root);draw();
+  return st;
+}
+$$('[data-ask]').forEach(el=>offerFlow(el,ASKV[el.dataset.ask],$('.app',el),{base:OFFER3,many:OFFER27}));
+
+/* ============ 04 COMPUTER ASKS ============ */
+const PCV={
+  A:s=>{
+    const L=s.list;
+    if(s.ph==='closed'||s.ph==='declined'||s.ph==='timeout')return s.ph==='closed'?'':`<div class="toastp deskmsg">${s.ph==='timeout'?'No answer · CMF Phone was told':'Declined · CMF Phone was told'}</div>`;
+    if(s.bg)return s.ph==='done'?`<div class="toastp deskmsg">${headline(L)} from CMF Phone saved · ~/Downloads/hyprKvm</div>`:'';
+    if(s.auto&&s.ph!=='offer')return s.ph==='done'?`<div class="toastp deskmsg">${headline(L)} from CMF Phone saved · ~/Downloads/hyprKvm</div>`:`<div class="toastp deskmsg"><span data-pct>0%</span> · ${headline(L)} from CMF Phone</div>`;
+    const body=s.ph==='offer'?`
+      <div class="phead"><span class="label"><span class="dot live" style="margin-right:8px"></span>Incoming · CMF Phone</span><button class="ib" data-act="decline" aria-label="Decline">${I.x}</button></div>
+      <div class="ofh"><span class="devic">${I.phone}</span><div><h2 class="display">${headline(L)}</h2><span class="label">${fmtB(sum(L))} · names and sizes only</span></div></div>
+      <div>${offerList(L,s.expanded,4)}</div>
+      <div class="kv"><span>Save to</span><button class="sel">~/Downloads/hyprKvm</button></div>
+      <label class="kv"><span>Always accept from CMF Phone</span><input class="switch" type="checkbox" data-act="always" ${s.always?'checked':''}></label>
+      <div class="btnrow"><span class="label">Declines in <span data-cd>${fmtT(s.left)}</span></span><button class="pill ghost" data-act="decline">Decline</button><button class="pill" data-act="accept">Accept</button></div>`
+    :s.ph==='done'?`<div class="phead"><span class="label"><span class="dot on" style="margin-right:8px"></span>From CMF Phone</span><button class="ib" data-act="close" aria-label="Close">${I.x}</button></div>
+      <div class="ofh done-in drawn"><span class="devic">${sv('<path class="ck" d="M5 12.5l4.5 4.5L19 7.5"/>',22)}</span><div><h2 class="display">Saved</h2><span class="label">${headline(L)} · ${fmtB(sum(L))}</span></div></div>
+      <div class="kv"><span>~/Downloads/hyprKvm</span></div>
+      <div class="btnrow"><button class="pill ghost" data-act="close">Close</button><button class="pill" data-act="close">${I.folder} Open folder</button></div>`
+    :`<div class="phead"><span class="label"><span class="dot blink" style="margin-right:8px"></span>Receiving · CMF Phone</span><button class="ib" data-act="close" aria-label="Hide">${I.x}</button></div>
+      <div class="ofh"><span class="devic">${I.phone}</span><div><h2 class="display" data-pct>0%</h2><span class="label" style="white-space:nowrap"><span data-got></span> · <span data-left></span></span></div></div>
+      <div class="bar big"><i data-tbar></i></div>
+      <div style="max-height:220px;overflow:auto;scrollbar-width:none">${L.map((f,i)=>`<div class="frow q" data-i="${i}">${tag(f)}<div class="fm"><span class="fn">${esc(f.n)}</span><div class="bar sm"><i></i></div></div><span class="st label">Queued</span></div>`).join('')}</div>
+      <div class="btnrow"><button class="pill danger" data-act="decline">Cancel</button><button class="pill ghost" data-act="close">Hide</button></div>`;
+    return `<div class="popc" ${s.ph==='offer'?'':'style="animation:none"'}><div class="tilewin"><div class="pw">${body}</div></div></div>`;
+  },
+  B:s=>{
+    const L=s.list;
+    if(s.ph==='closed')return '';
+    if(s.ph==='declined'||s.ph==='timeout')return `<div class="toastp deskmsg">${s.ph==='timeout'?'No answer · CMF Phone was told':'Declined · CMF Phone was told'}</div>`;
+    const who=(t,sub,act)=>`<div class="who"><span class="devic">${I.phone}</span><div style="min-width:0"><b>${t}</b><small>${sub}</small></div>${act}</div>`;
+    const body=s.ph==='offer'?`${who('CMF Phone',`${headline(L)} · ${fmtB(sum(L))}`,`<span class="label" data-cd>${fmtT(s.left)}</span>`)}
+      ${s.expanded?offerList(L,true,20):`<button class="more" data-act="expand" style="padding:0">Show files ${I.chev}</button>`}
+      <div class="btnrow"><button class="pill ghost" data-act="decline">Decline</button><button class="pill" data-act="accept">Accept</button></div>`
+    :s.ph==='done'?`<div class="drawn done-in" style="display:contents">${who(`${headline(L)} saved`,'~/Downloads/hyprKvm',`<button class="ib" data-act="close" aria-label="Dismiss">${I.x}</button>`)}</div>
+      <div class="btnrow"><button class="pill ghost" data-act="close">Show in folder</button><button class="pill" data-act="close">Open</button></div>`
+    :`${who(s.auto?'Receiving · auto-accepted':'Receiving',`<span data-cur></span>`,`<span class="label" data-pct>0%</span>`)}
+      <div class="bar"><i data-tbar></i></div>
+      <div class="meta3 label" style="font-size:10px"><b data-got></b><span data-left></span></div>
+      <div class="btnrow"><button class="pill danger" data-act="decline">Cancel</button></div>`;
+    return `<div class="cornerc" ${s.ph==='offer'||(s.auto&&s.ph==='recv')?'':'style="animation:none"'}><div class="tilewin"><div class="cw">${body}</div></div></div>`;
+  },
+  C:s=>{
+    const L=s.list;
+    if(s.ph==='closed')return '';
+    const n=(t,b,acts,bar)=>`<div class="notif" ${s.ph==='offer'||s.auto?'':'style="animation:none"'}><span class="nic">hK</span><div style="min-width:0"><b>${t}</b><div class="nb">${b}</div>${bar?'<div class="nbar"><i data-tbar></i></div>':''}</div>${acts?`<div class="nact">${acts}</div>`:''}</div>`;
+    if(s.ph==='declined'||s.ph==='timeout')return '';
+    if(s.ph==='offer')return n(`CMF Phone wants to send ${headline(L)}`,`${fmtB(sum(L))} · ${esc(L[0].n)} and ${L.length-1} more`,`<button data-act="decline">Decline</button><button data-act="accept">Accept</button>`);
+    if(s.ph==='done')return n(`${headline(L)} saved`,'~/Downloads/hyprKvm · from CMF Phone',`<button data-act="close">Show in folder</button><button data-act="close">Open</button>`);
+    return n(`Receiving ${headline(L)} from CMF Phone`,`<span data-pct>0%</span> · <span data-left></span>`,`<button data-act="decline">Cancel</button>`,true);
+  },
+};
+$$('[data-pc]').forEach(el=>offerFlow(el,PCV[el.dataset.pc],$('.layer',el),{base:PCOFFER}));
+
+drawPicks();
+</script>
+</body>
+</html>

@@ -127,11 +127,17 @@ Useful checks:
 cargo run -p edge-receiver-linux -- --test-clipboard
 cargo run -p edge-receiver-linux -- --test-input pointer
 cargo run -p edge-receiver-linux -- --test-capture left
+cargo run -p edge-receiver-linux -- --test-media
 ```
 
 The capture check uses the desktop InputCapture portal and reports event counts
 without printing key codes or typed text. Cross the selected edge to activate
 it; `Ctrl+Alt+Pause` releases capture locally even without a peer.
+
+The media check lists the MPRIS players on the session bus (Spotify, browsers,
+VLC, mpv with `mpv-mpris`) and follows them live. Type `help` for commands:
+play, pause, next, previous, seek, shuffle, loop and volume go to the selected
+player, and `info` shows what a player provides. No peer is needed.
 
 With `[clipboard].enabled = true`, connected devices automatically synchronize
 text clipboard changes in both directions. With `images_enabled = true`, static
@@ -157,7 +163,39 @@ cannot receive chunked text. Oversized text is then skipped with a warning
 instead of dropping the connection.
 
 Multiple copied files, arbitrary files, and file paths themselves are
-intentionally not transferred.
+intentionally not transferred **through the clipboard**. Sending files to a
+phone is a separate, explicit feature (below); it never sends paths either.
+
+### Files and media with a phone
+
+A paired phone with the `files` grant can send photos and files to this
+computer, and receive them:
+
+```bash
+edge-receiver-linux send-files "CMF Phone 2 Pro" ~/Pictures/holiday.jpg
+edge-receiver-linux transfers
+edge-receiver-linux transfer-cancel <id>
+```
+
+The tray's phone menu has **Send files to …** (the desktop's file chooser)
+and **Open received files**. Received files go to `[files] download_dir`
+(default: your Downloads folder's `hyprKvm`), never overwriting anything. Each
+offer waits for an answer in hyprKvm's Files popup (or `transfer-accept`); set
+`auto_accept_phones = true` to save them straight away.
+Interrupted transfers resume without duplicating files.
+
+With the `media` grant, the phone shows and controls what's playing here
+(MPRIS), including on its lock screen. `[media] fetch_remote_artwork = true`
+also fetches `https` album art (public addresses only). The other way round,
+when the phone turns on **This phone on …** in its Media page (and has
+notification access), its players appear here as MPRIS players named
+`hyprkvm.phone_<n>`, so `playerctl`, your shell's media widget and the media
+keys control them.
+
+Grants are per phone and can change while it's connected:
+`edge-receiver-linux phone-grants <phone>` and
+`edge-receiver-linux phone-grant <phone> media|files on|off`, or the
+checkboxes in the tray's phone menu.
 
 With `input.inject.backend = "auto"`, `--test-input` uses `uinput` in a Niri session so
 synthetic keys pass through Niri's normal compositor-shortcut path. On Hyprland

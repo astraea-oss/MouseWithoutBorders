@@ -13,6 +13,9 @@ pub const MAIN: &str = "main";
 pub const PAIR_PHONE: &str = "pair-phone";
 pub const PAIR_PHONE_TITLE: &str = "Add a phone · hyprKvm";
 const PAIR_PHONE_SIZE: (f64, f64) = (380.0, 520.0);
+pub const FILES: &str = "files";
+pub const FILES_TITLE: &str = "Files from your phone · hyprKvm";
+const FILES_SIZE: (f64, f64) = (380.0, 480.0);
 
 const DECORATED: bool = cfg!(windows);
 
@@ -23,6 +26,8 @@ pub enum Route {
     View,
     Settings,
     PairPhone,
+    /// A phone's files waiting for an answer, and their progress.
+    Files,
 }
 
 impl Route {
@@ -39,6 +44,7 @@ impl Route {
                 Some("view") => return Self::View,
                 Some("settings") => return Self::Settings,
                 Some("pair-phone") => return Self::PairPhone,
+                Some("files") => return Self::Files,
                 Some(_) => return Self::Home,
                 None => {}
             }
@@ -62,6 +68,7 @@ pub fn route(app: &AppHandle, route: Route) -> Result<()> {
             window.set_focus().ok();
         }
         Route::PairPhone => open_pair_phone(app)?,
+        Route::Files => open_files(app)?,
     }
     Ok(())
 }
@@ -101,6 +108,34 @@ pub fn open_pair_phone(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
+/// The incoming-files popup. Like Add a phone it's fixed-size, so Hyprland
+/// floats it; it doesn't take focus from what you're typing in.
+pub fn open_files(app: &AppHandle) -> Result<()> {
+    if let Some(window) = app.get_webview_window(FILES) {
+        window.unminimize().ok();
+        window.show().ok();
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(app, FILES, WebviewUrl::App("files".into()))
+        .title(FILES_TITLE)
+        .inner_size(FILES_SIZE.0, FILES_SIZE.1)
+        .min_inner_size(FILES_SIZE.0, FILES_SIZE.1)
+        .max_inner_size(FILES_SIZE.0, FILES_SIZE.1)
+        .resizable(false)
+        .decorations(DECORATED)
+        .focused(false)
+        .always_on_top(true)
+        .center()
+        .build()?;
+    Ok(())
+}
+
+pub fn close_files(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(FILES) {
+        window.close().ok();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Route;
@@ -119,6 +154,10 @@ mod tests {
         assert_eq!(
             Route::from_args(&["hyprkvm", "--route", "settings"]),
             Route::Settings
+        );
+        assert_eq!(
+            Route::from_args(&["hyprkvm", "--route", "files"]),
+            Route::Files
         );
         assert_eq!(
             Route::from_args(&["hyprkvm", "--route", "nope"]),

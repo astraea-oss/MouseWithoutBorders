@@ -3,7 +3,8 @@
   // dot-matrix word and a footer, beside a phone drawn in dots, with
   // small buttons for what can be done to the phone right now. With no phone
   // paired it offers to add one.
-  import type { PhoneState } from './types';
+  import { bytes, finished, headline, percent, running, savedLine, succeeded, why } from './files';
+  import type { FileTransfer, PhoneState } from './types';
 
   let {
     phone = null,
@@ -11,7 +12,10 @@
     disabled = false,
     onclick,
     onsend,
-    onstopview
+    onstopview,
+    onfiles,
+    transfer = null,
+    oncancel
   }: {
     /** The paired phone, or null for the "add a phone" card. */
     phone?: PhoneState | null;
@@ -24,7 +28,23 @@
     onsend?: () => void;
     /** End the phone's Remote View of this computer. */
     onstopview?: () => void;
+    /** Pick files to send to the phone; no button without it. */
+    onfiles?: () => void;
+    /** A transfer with this phone to show under the card. */
+    transfer?: FileTransfer | null;
+    oncancel?: () => void;
   } = $props();
+
+  const xferLine = $derived.by(() => {
+    const t = transfer;
+    if (!t) return '';
+    const what = headline(t.files);
+    if (succeeded(t)) return t.incoming ? savedLine(t) : `Sent ${what}`;
+    if (finished(t)) return t.state === 'cancelled' || t.state === 'declined' ? `Stopped · ${what}` : `Failed · ${why(t)}`;
+    if (running(t)) return `${t.incoming ? 'Receiving' : 'Sending'} ${what} · ${bytes(t.done_bytes)} of ${bytes(t.total_bytes)}`;
+    if (t.state === 'waiting for you') return `${what} waiting for you`;
+    return t.state === 'offered to the phone' ? `${what} · waiting for the phone to accept` : `${what} · waiting for the phone`;
+  });
 
   // The phone in dots: an outline with the corners rounded off, a speaker
   // slot at the top and a home bar at the bottom, the screen left empty so
@@ -88,7 +108,7 @@
       </span>
     </span>
   </button>
-  {#if phone?.connected && (viewing || onsend)}
+  {#if phone?.connected && (viewing || onsend || onfiles)}
     <span class="acts">
       {#if viewing}
         <button
@@ -103,6 +123,13 @@
           </svg>
         </button>
       {/if}
+      {#if onfiles}
+        <button type="button" class="ib sm" aria-label="Send files to phone" title="Send files" onclick={onfiles}>
+          <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M14 3H6v18h12V7zM14 3v4h4M12 17v-6M9 14l3-3 3 3" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="square" />
+          </svg>
+        </button>
+      {/if}
       {#if onsend}
         <button type="button" class="ib sm" aria-label="Send clipboard to phone" onclick={onsend}>
           <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
@@ -112,10 +139,28 @@
       {/if}
     </span>
   {/if}
+  {#if transfer}
+    {@const t = transfer}
+    <div class="xfer" class:done={finished(t)} class:bad={finished(t) && !succeeded(t)}>
+      <div class="xrow">
+        <span class="xline">
+          {#if running(t)}<span class="dot blink"></span>{/if}
+          {xferLine}
+        </span>
+        {#if !finished(t)}
+          {#if running(t)}<span class="label pct">{percent(t)}%</span>{/if}
+          <button type="button" class="ib xs" aria-label="Cancel transfer" onclick={oncancel}>
+            <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.6" fill="none" /></svg>
+          </button>
+        {/if}
+      </div>
+      <div class="bar" class:idle={!running(t) && !finished(t)}><i class:run={running(t)} style:width="{finished(t) ? (succeeded(t) ? 100 : percent(t)) : percent(t)}%"></i></div>
+    </div>
+  {/if}
 </div>
 
 <style>
-  .phonecard { grid-column: 1 / -1; display: flex; align-items: flex-end; position: relative; min-width: 0; padding: 0; }
+  .phonecard { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: flex-end; position: relative; min-width: 0; padding: 0; }
   .phonecard:has(.main:hover:not(:disabled)) { background: #161616; }
   .main {
     flex: 1; display: flex; align-items: center; gap: var(--tile-pad, 12px); min-width: 0; padding: var(--tile-pad, 12px);
@@ -140,5 +185,21 @@
   .foot span { color: var(--grey-dim); }
   .foot span:first-child { color: var(--grey); }
   .foot span.live { color: var(--red); }
+
+  .xfer { flex-basis: 100%; display: grid; gap: 8px; padding: 0 var(--tile-pad, 12px) var(--tile-pad, 12px); animation: rise .3s cubic-bezier(.2, .8, .2, 1); }
+  .xrow { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .xline { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .xfer.bad .xline { color: var(--red); }
+  .pct { font-variant-numeric: tabular-nums; color: var(--white); }
+  .ib.xs { width: 24px; height: 24px; }
+  .bar { height: 4px; border-radius: 99px; background: var(--surface-raised); overflow: hidden; position: relative; }
+  .bar i { position: absolute; inset: 0 auto 0 0; background: var(--white); border-radius: inherit; transition: width .4s linear; }
+  .bar i.run { background: linear-gradient(90deg, #fff 0 35%, #9a9a9a 50%, #fff 65% 100%); background-size: 220px 100%; animation: shimmer 1.4s linear infinite; }
+  .bar.idle { background: repeating-linear-gradient(90deg, var(--surface-raised) 0 6px, transparent 6px 10px); }
+  .xfer.done .bar i { background: var(--grey-dim); }
+  .xfer.bad .bar i { background: var(--red); }
+  @keyframes shimmer { from { background-position: 220px 0; } to { background-position: -220px 0; } }
+  @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+  @media (prefers-reduced-motion: reduce) { .bar i.run, .xfer { animation: none; } }
 
 </style>

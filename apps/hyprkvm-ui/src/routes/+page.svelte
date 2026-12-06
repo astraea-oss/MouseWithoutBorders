@@ -6,7 +6,8 @@
   import Overlays from '../lib/Overlays.svelte';
   import PhoneCard from '../lib/PhoneCard.svelte';
   import { settings } from '../lib/settings.svelte';
-  import type { AudioTarget, ClipboardMode, PhoneState } from '../lib/types';
+  import { finished } from '../lib/files';
+  import type { AudioTarget, ClipboardMode, FileTransfer, PhoneState } from '../lib/types';
 
   settings.start();
 
@@ -161,6 +162,37 @@
     if (snap.audio.from_phone === phone.fingerprint) return 'from';
     return '';
   }
+
+  // ---- Files ------------------------------------------------------------------
+
+  // Transfers that finished while this page watched, shown for a moment.
+  let wasActive = new Set<string>();
+  let justDone = $state<Record<string, number>>({});
+
+  $effect(() => {
+    const now = Date.now();
+    const active = new Set<string>();
+    for (const t of backend.transfers) {
+      if (!finished(t)) active.add(t.id);
+      else if (wasActive.has(t.id)) {
+        justDone[t.id] = now;
+        setTimeout(() => delete justDone[t.id], 6000);
+      }
+    }
+    wasActive = active;
+  });
+
+  function phoneTransfer(phone: PhoneState): FileTransfer | null {
+    const mine = backend.transfers.filter((t) => t.phone === phone.fingerprint);
+    return mine.find((t) => !finished(t)) ?? mine.find((t) => t.id in justDone) ?? null;
+  }
+
+  async function sendFiles(phone: PhoneState) {
+    await run(async () => {
+      const said = await actions.sendFilesToPhone(phone.fingerprint, phone.name);
+      if (said) note(said);
+    });
+  }
 </script>
 
 <div class="app">
@@ -259,6 +291,12 @@
                   ? () => run(async () => note(await actions.sendClipboardToPhone(phone.fingerprint)))
                   : undefined}
                 onstopview={() => run(() => actions.stopPhoneView(phone.fingerprint), 'Stopped Remote View')}
+                onfiles={phone.files ? () => sendFiles(phone) : undefined}
+                transfer={phoneTransfer(phone)}
+                oncancel={() => {
+                  const t = phoneTransfer(phone);
+                  if (t) run(() => actions.transferAction(t.id, 'cancel'));
+                }}
               />
             {:else}
               <PhoneCard disabled={!online} onclick={() => run(actions.openPhonePairing)} />

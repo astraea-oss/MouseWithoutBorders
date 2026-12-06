@@ -5,7 +5,7 @@ use std::{
 
 use edge_protocol::{
     CLIPBOARD_IMAGE_EXTENSION, CLIPBOARD_TEXT_CHUNKS_EXTENSION, ClipboardCancelReason,
-    ClipboardEvent, Frame,
+    ClipboardEvent,
 };
 use image::{DynamicImage, ImageFormat, ImageReader, Limits, RgbaImage};
 use sha2::{Digest, Sha256};
@@ -15,53 +15,8 @@ pub const MAX_IMAGE_PIXELS: u64 = 16_777_216;
 pub const TRANSFER_CHUNK_BYTES: usize = 16 * 1024;
 pub const IMAGE_CHUNK_BYTES: usize = TRANSFER_CHUNK_BYTES;
 pub const IMAGE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(10);
-pub const MAX_HIGH_PRIORITY_FRAMES_BEFORE_IMAGE_CHUNK: u8 = 64;
-
-#[derive(Debug, Default)]
-pub struct ImageTransferSchedule {
-    high_priority_frames_since_chunk: u8,
-}
-
-impl ImageTransferSchedule {
-    pub fn record_high_priority_frame(&mut self) {
-        self.high_priority_frames_since_chunk =
-            self.high_priority_frames_since_chunk.saturating_add(1);
-    }
-
-    pub fn record_image_chunk(&mut self) {
-        self.high_priority_frames_since_chunk = 0;
-    }
-
-    pub fn image_chunk_is_due(&self) -> bool {
-        self.high_priority_frames_since_chunk >= MAX_HIGH_PRIORITY_FRAMES_BEFORE_IMAGE_CHUNK
-    }
-
-    /// Records a frame this peer sent. Chunks reset the budget; everything else
-    /// spends it.
-    pub fn record_sent_frame(&mut self, frame: &Frame) {
-        if matches!(
-            frame,
-            Frame::Clipboard(ClipboardEvent::ImageChunk { .. } | ClipboardEvent::TextChunk { .. })
-        ) {
-            self.record_image_chunk();
-        } else {
-            self.record_high_priority_frame();
-        }
-    }
-
-    /// Records a frame this peer received.
-    ///
-    /// A receiver under remote control sends almost nothing of its own, so a
-    /// budget spent only by outbound frames advances at the heartbeat rate and
-    /// leaves an outgoing image transfer starved behind inbound input. Inbound
-    /// work has to count too. Clipboard frames are excluded: they belong to the
-    /// transfer itself and must not spend its own starvation budget.
-    pub fn record_received_frame(&mut self, frame: &Frame) {
-        if !matches!(frame, Frame::Clipboard(_)) {
-            self.record_high_priority_frame();
-        }
-    }
-}
+/// Moved to `edge-protocol`, where the frame scheduler uses it.
+pub use edge_protocol::{ImageTransferSchedule, MAX_HIGH_PRIORITY_FRAMES_BEFORE_IMAGE_CHUNK};
 
 /// Clipboard transfer features negotiated through `Hello` extensions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -624,6 +579,7 @@ fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use edge_protocol::Frame;
 
     fn limits(max_bytes: usize) -> TransferLimits {
         TransferLimits {

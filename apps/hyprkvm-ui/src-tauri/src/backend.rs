@@ -13,7 +13,7 @@ use std::{
 
 use edge_control::{
     client::{Client, ConnectError, RequestError},
-    protocol::{ControlError, ErrorKind, Event, Hello, Reply, Request, Snapshot},
+    protocol::{ControlError, ErrorKind, Event, FileTransfer, Hello, Reply, Request, Snapshot},
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -59,6 +59,8 @@ pub struct UiState {
     pub snapshot: Option<Box<Snapshot>>,
     /// The settings file to edit while the backend is down, if known.
     pub offline_config: Option<PathBuf>,
+    /// Recent file transfers with phones, newest first.
+    pub transfers: Vec<FileTransfer>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -117,6 +119,7 @@ impl Backend {
                 connection: Connection::Connecting,
                 snapshot: None,
                 offline_config: expected_config.clone(),
+                transfers: Vec::new(),
             }),
             wake: Notify::new(),
             expected_config,
@@ -145,6 +148,7 @@ impl Backend {
         }
         if !matches!(connection, Connection::Connected { .. }) {
             state.snapshot = None;
+            state.transfers.clear();
         }
         state.connection = connection.clone();
         drop(state);
@@ -165,6 +169,22 @@ impl Backend {
         state.snapshot = Some(snapshot.clone());
         drop(state);
         let _ = self.app.emit("backend://snapshot", &snapshot);
+    }
+
+    fn set_transfers(&self, transfers: Vec<FileTransfer>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .transfers = transfers.clone();
+        let _ = self.app.emit("backend://transfers", &transfers);
+    }
+
+    /// The transfer with this id, as last reported.
+    pub fn transfer(&self, id: &str) -> Option<FileTransfer> {
+        self.state()
+            .transfers
+            .into_iter()
+            .find(|transfer| transfer.id == id)
     }
 
     pub fn mark_starting(&self) {
@@ -206,6 +226,13 @@ impl Backend {
                                     hello: Box::new(hello),
                                 });
                                 self.set_snapshot(snapshot);
+                                // Later changes arrive as events; an older
+                                // backend without transfers just says no.
+                                if let Ok(Reply::Transfers { transfers }) =
+                                    client.request(Request::Transfers).await
+                                {
+                                    self.set_transfers(transfers);
+                                }
                                 while let Some(event) = events.recv().await {
                                     self.handle_event(event);
                                 }
@@ -256,6 +283,7 @@ impl Backend {
             Event::PhonePairing(update) => {
                 let _ = self.app.emit("backend://phone-pairing", &update);
             }
+            Event::Transfers { transfers } => self.set_transfers(transfers),
             Event::Stopping { restarting } => {
                 let _ = self.app.emit("backend://stopping", restarting);
             }

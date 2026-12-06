@@ -19,9 +19,9 @@ use edge_control::{
     SettingsDraft,
     framing::{FrameError, read_frame_async, supports, write_frame_async},
     protocol::{
-        Capabilities, ClientMessage, ControlError, Controller, ErrorKind, Event, Hello, LinkState,
-        Outcome, PROTOCOL_VERSION, PhonePairingOffer, PhonePairingUpdate, PhoneState, Reply,
-        Request, ServerMessage, SettingsView, Snapshot,
+        Capabilities, ClientMessage, ControlError, Controller, ErrorKind, Event, FileTransfer,
+        Hello, LinkState, Outcome, PROTOCOL_VERSION, PhonePairingOffer, PhonePairingUpdate,
+        PhoneState, Reply, Request, ServerMessage, SettingsView, Snapshot, TransferAction,
     },
 };
 use tokio::{
@@ -32,8 +32,10 @@ use tokio::{
 
 use crate::{
     append_portable_log,
+    files_hub::TransferView,
     notification_setup::NotificationControl,
     phone::{PairingOffer, PhoneRequest},
+    phone_files::FilesAction,
     tray::{ControllerChoice, ReceiverTrayHandle, TrayCommand, TrayStatus},
 };
 
@@ -42,6 +44,8 @@ const REQUEST_QUEUE: usize = 16;
 const PHONE_LIST_TIMEOUT: Duration = Duration::from_millis(500);
 /// Sending reads the clipboard, which can take a moment for an image.
 const PHONE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a subscribed client's transfer list is checked for changes.
+const TRANSFERS_POLL: Duration = Duration::from_millis(400);
 
 static REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -97,7 +101,11 @@ pub(crate) async fn serve(
         context,
         status: None,
         pairing: None,
+        transfers: None,
+        download_dir: None,
     };
+    let mut transfers_poll = time::interval(TRANSFERS_POLL);
+    transfers_poll.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let result = loop {
         tokio::select! {
             message = incoming.recv() => {
@@ -141,6 +149,14 @@ pub(crate) async fn serve(
                 }
                 let event = Event::Snapshot(Box::new(connection.snapshot().await));
                 write_frame_async(&mut writer, &ServerMessage::Event { event }).await?;
+            }
+            _ = transfers_poll.tick(), if connection.status.is_some() => {
+                let transfers = connection.transfers().await;
+                if connection.transfers.as_ref() != Some(&transfers) {
+                    connection.transfers = Some(transfers.clone());
+                    let event = Event::Transfers { transfers };
+                    write_frame_async(&mut writer, &ServerMessage::Event { event }).await?;
+                }
             }
             outcome = paired(&mut connection.pairing) => {
                 connection.pairing = None;
@@ -219,6 +235,29 @@ struct Connection {
     context: ControlContext,
     status: Option<watch::Receiver<TrayStatus>>,
     pairing: Option<PendingPairing>,
+    /// The transfer list last pushed to a subscribed client.
+    transfers: Option<Vec<FileTransfer>>,
+    /// Where files from phones are saved, read once per connection.
+    download_dir: Option<PathBuf>,
+}
+
+fn file_transfer(view: TransferView, folder: Option<&Path>) -> FileTransfer {
+    FileTransfer {
+        id: hex::encode(view.id),
+        phone: view.phone,
+        phone_name: view.phone_name,
+        folder: view
+            .incoming
+            .then(|| folder.map(Path::to_path_buf))
+            .flatten(),
+        incoming: view.incoming,
+        state: view.state,
+        files: view.files,
+        sizes: view.sizes,
+        duplicates: view.duplicates,
+        done_bytes: view.done_bytes,
+        total_bytes: view.total_bytes,
+    }
 }
 
 fn error(kind: ErrorKind, message: impl Into<String>) -> Outcome {
@@ -473,6 +512,72 @@ impl Connection {
                     .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
                 done()
             }
+            Request::Transfers => {
+                let transfers = self.transfers().await;
+                (Outcome::Ok(Reply::Transfers { transfers }), After::Nothing)
+            }
+            Request::SendFilesToPhone { fingerprint, paths } => {
+                let count = paths.len();
+                let (reply, result) = oneshot::channel();
+                self.context
+                    .requests
+                    .send(PhoneRequest::SendFiles {
+                        device: fingerprint,
+                        paths,
+                        reply,
+                    })
+                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                match result.await {
+                    Ok(Ok(_)) => {
+                        let text = if count == 1 {
+                            "Sending 1 file".to_string()
+                        } else {
+                            format!("Sending {count} files")
+                        };
+                        (Outcome::Ok(Reply::Message { text }), After::Nothing)
+                    }
+                    Ok(Err(message)) => return Err(error(ErrorKind::Failed, message)),
+                    Err(_) => {
+                        return Err(error(ErrorKind::Failed, "no answer from phone sessions"));
+                    }
+                }
+            }
+            Request::TransferAction { id, action } => {
+                let (reply, result) = oneshot::channel();
+                let action = match action {
+                    TransferAction::Accept => FilesAction::Accept,
+                    TransferAction::Decline => FilesAction::Decline,
+                    TransferAction::Cancel => FilesAction::Cancel,
+                };
+                self.context
+                    .requests
+                    .send(PhoneRequest::TransferAction { id, action, reply })
+                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                match result.await {
+                    Ok(Ok(())) => done(),
+                    Ok(Err(message)) => return Err(error(ErrorKind::Unavailable, message)),
+                    Err(_) => {
+                        return Err(error(ErrorKind::Failed, "no answer from phone sessions"));
+                    }
+                }
+            }
+            Request::SetFilesAutoAccept { enabled } => {
+                let mut config = self.load_config().await?;
+                config.files.auto_accept_phones = enabled;
+                config
+                    .save(&self.context.config_path)
+                    .await
+                    .map_err(|e| error(ErrorKind::Failed, format!("couldn't save: {e}")))?;
+                self.context
+                    .requests
+                    .send(PhoneRequest::SetFilesAutoAccept { enabled })
+                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                append_portable_log(
+                    &self.context.log_path,
+                    format!("hyprKvm set auto-accept from phones to {enabled}"),
+                );
+                done()
+            }
             Request::Diagnostics => {
                 let report = self.report().await;
                 (Outcome::Ok(Reply::Diagnostics { report }), After::Nothing)
@@ -488,6 +593,32 @@ impl Connection {
                 done()
             }
         })
+    }
+
+    /// Recent transfers, newest first; empty when phones aren't served.
+    async fn transfers(&mut self) -> Vec<FileTransfer> {
+        if self.download_dir.is_none()
+            && let Ok(config) = self.load_config().await
+        {
+            self.download_dir = Some(config.files.download_path());
+        }
+        let (reply, list) = oneshot::channel();
+        if self
+            .context
+            .requests
+            .send(PhoneRequest::Transfers { reply })
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let list = time::timeout(PHONE_LIST_TIMEOUT, list)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        list.into_iter()
+            .map(|view| file_transfer(view, self.download_dir.as_deref()))
+            .collect()
     }
 
     async fn load_config(&self) -> Result<AppConfig, Outcome> {
@@ -541,6 +672,7 @@ impl Connection {
                         accepts_audio: false,
                         viewing: false,
                         controlling: false,
+                        files: false,
                     });
                 }
             }
@@ -669,6 +801,111 @@ mod tests {
             panic!("expected a snapshot");
         };
         assert!(snapshot.revision > 0);
+    }
+
+    /// Plays the phone sessions' part for the file requests.
+    fn answer_files(
+        mut requests: mpsc::UnboundedReceiver<PhoneRequest>,
+    ) -> mpsc::UnboundedReceiver<String> {
+        let (seen_tx, seen) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(request) = requests.recv().await {
+                match request {
+                    PhoneRequest::List { reply } => {
+                        reply.send(Vec::new()).ok();
+                    }
+                    PhoneRequest::Transfers { reply } => {
+                        reply
+                            .send(vec![TransferView {
+                                id: [0xab; 16],
+                                phone: "aa:bb".into(),
+                                phone_name: "CMF Phone".into(),
+                                incoming: true,
+                                state: "waiting for you".into(),
+                                files: vec!["a.jpg".into(), "b.pdf".into()],
+                                sizes: vec![3, 5],
+                                duplicates: 0,
+                                done_bytes: 0,
+                                total_bytes: 8,
+                            }])
+                            .ok();
+                    }
+                    PhoneRequest::SendFiles {
+                        device,
+                        paths,
+                        reply,
+                    } => {
+                        seen_tx.send(format!("send {device} {}", paths.len())).ok();
+                        reply.send(Ok("ab".into())).ok();
+                    }
+                    PhoneRequest::TransferAction { id, action, reply } => {
+                        seen_tx.send(format!("{action:?} {id}")).ok();
+                        reply.send(Ok(())).ok();
+                    }
+                    PhoneRequest::SetFilesAutoAccept { enabled } => {
+                        seen_tx.send(format!("auto {enabled}")).ok();
+                    }
+                    _ => {}
+                }
+            }
+        });
+        seen
+    }
+
+    #[tokio::test]
+    async fn file_requests_reach_the_phone_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (context, requests) = context(dir.path());
+        AppConfig::receiver_default()
+            .save(&context.config_path)
+            .await
+            .unwrap();
+        let mut seen = answer_files(requests);
+        let (_hello, client, _events) = connect(context.clone()).await;
+
+        let Reply::Transfers { transfers } = client.request(Request::Transfers).await.unwrap()
+        else {
+            panic!("expected transfers");
+        };
+        assert_eq!(transfers.len(), 1);
+        assert_eq!(transfers[0].id, "ab".repeat(16));
+        assert_eq!(transfers[0].sizes, [3, 5]);
+        assert!(
+            transfers[0].folder.is_some(),
+            "incoming transfers say where files go"
+        );
+
+        let reply = client
+            .request(Request::SendFilesToPhone {
+                fingerprint: "aa:bb".into(),
+                paths: vec!["/tmp/a".into(), "/tmp/b".into()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            reply,
+            Reply::Message {
+                text: "Sending 2 files".into()
+            }
+        );
+        assert_eq!(seen.recv().await.unwrap(), "send aa:bb 2");
+
+        client
+            .request(Request::TransferAction {
+                id: "abab".into(),
+                action: TransferAction::Decline,
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen.recv().await.unwrap(), "Decline abab");
+
+        client
+            .request(Request::SetFilesAutoAccept { enabled: false })
+            .await
+            .unwrap();
+        assert_eq!(seen.recv().await.unwrap(), "auto false");
+        let saved = AppConfig::load(&context.config_path).await.unwrap();
+        assert!(!saved.files.auto_accept_phones, "the setting is saved too");
     }
 
     #[tokio::test]

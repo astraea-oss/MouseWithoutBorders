@@ -15,7 +15,23 @@
 //! list-phones         → phone <name> connected|disconnected …, then end
 //! status              → summary <text>, [peer <name>], [ping <ms>], diag <key>=<value> …, then end
 //! arm-pairing         → ok | error <message>
+//! phone-grants <name|fingerprint>
+//!                     → device <name>, fingerprint <fp>, connected yes|no,
+//!                       grant <name> on|off …, then end | not-found
+//! peer-grants <name|fingerprint>
+//!                     → the same for a paired computer
+//! phone-grant <grant> on|off <expected fp|-> <name|fingerprint>
+//! peer-grant <grant> on|off <expected fp|-> <name|fingerprint>
+//!                     → [warning <text>], then ok | revoked-not-saved <message>
+//!                       | not-found | pin-changed | error <message>
+//! send-files {"device": …, "paths": […]}
+//!                     → queued <id> | error <message>
+//! transfers           → transfer <json> …, then end
+//! transfer-accept|transfer-decline|transfer-cancel <id prefix>
+//!                     → ok | error <message>
 //! ```
+//!
+//! Device names may contain spaces, so they come last.
 //!
 //! The settings window uses the same commands. A client that starts with a
 //! NUL byte speaks the framed protocol in `control_v1` instead.
@@ -38,7 +54,9 @@ use tokio::{
 use crate::{
     AbortOnDropTask, append_portable_log,
     control_v1::ControlContext,
-    phone::{PairingOffer, PhoneRequest},
+    files_hub::TransferView,
+    phone::{GrantOutcome, PairingOffer, PhoneGrants, PhoneRequest},
+    phone_files::FilesAction,
     tray::{ReceiverTrayHandle, TrayCommand, TrayStatus},
 };
 
@@ -50,6 +68,54 @@ pub(crate) enum ControlCommand {
     UnpairPhone { name: String },
     /// List paired phones.
     ListPhones,
+    /// Show what a paired phone may use.
+    PhoneGrants {
+        /// The phone's name or key fingerprint.
+        device: String,
+    },
+    /// Turn a phone's media or files grant on or off. Turning one off stops
+    /// it on a connected phone before this returns.
+    PhoneGrant {
+        /// The phone's name or key fingerprint.
+        device: String,
+        /// `media` or `files`.
+        grant: String,
+        state: GrantState,
+    },
+    /// Send files to a phone. It saves photos and videos to its gallery and
+    /// anything else to Download/HyprMobile.
+    SendFiles {
+        /// The phone's name or key fingerprint.
+        device: String,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// List recent file transfers.
+    Transfers,
+    /// Accept files a phone offered (when set to ask first).
+    TransferAccept {
+        /// The transfer id shown by `transfers` (a prefix is enough).
+        id: String,
+    },
+    /// Decline files a phone offered.
+    TransferDecline { id: String },
+    /// Cancel a transfer in either direction.
+    TransferCancel { id: String },
+    /// Turn a paired computer's files grant on or off. A computer pair
+    /// needs it on both computers.
+    PeerGrant {
+        /// The computer's name or key fingerprint.
+        device: String,
+        /// `files`.
+        grant: String,
+        state: GrantState,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum GrantState {
+    On,
+    Off,
 }
 
 pub(crate) fn socket_path() -> Option<PathBuf> {
@@ -192,6 +258,104 @@ async fn handle_client(stream: UnixStream, context: ControlContext) -> Result<()
             }
             response + "end\n"
         }
+        (Some(kind @ ("phone-grants" | "peer-grants")), target) if !target.is_empty() => {
+            let (reply, grants) = oneshot::channel();
+            requests.send(if kind == "phone-grants" {
+                PhoneRequest::Grants { target, reply }
+            } else {
+                PhoneRequest::PeerGrants { target, reply }
+            })?;
+            match grants.await? {
+                Some(grants) => grants_reply(&grants),
+                None => "not-found\n".to_string(),
+            }
+        }
+        (Some(kind @ ("phone-grant" | "peer-grant")), rest) => {
+            let mut parts = rest.splitn(4, ' ');
+            let (Some(grant), Some(state), Some(expected), Some(target)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                writer
+                    .write_all(b"error usage: <grant> on|off <expected fp|-> <device>\n")
+                    .await?;
+                return Ok(());
+            };
+            let enabled = match state {
+                "on" => true,
+                "off" => false,
+                _ => {
+                    writer.write_all(b"error state must be on or off\n").await?;
+                    return Ok(());
+                }
+            };
+            let expected = (expected != "-").then(|| expected.to_string());
+            let (reply, outcome) = oneshot::channel();
+            let (target, grant) = (target.to_string(), grant.to_string());
+            requests.send(if kind == "phone-grant" {
+                PhoneRequest::SetGrant {
+                    target,
+                    expected,
+                    grant,
+                    enabled,
+                    reply,
+                }
+            } else {
+                PhoneRequest::SetPeerGrant {
+                    target,
+                    expected,
+                    grant,
+                    enabled,
+                    reply,
+                }
+            })?;
+            outcome_reply(&outcome.await?)
+        }
+        (Some("send-files"), json) => {
+            #[derive(serde::Deserialize)]
+            struct Send {
+                device: String,
+                paths: Vec<PathBuf>,
+            }
+            match serde_json::from_str::<Send>(&json) {
+                Ok(send) => {
+                    let (reply, result) = oneshot::channel();
+                    requests.send(PhoneRequest::SendFiles {
+                        device: send.device,
+                        paths: send.paths,
+                        reply,
+                    })?;
+                    match result.await? {
+                        Ok(id) => format!("queued {id}\n"),
+                        Err(error) => format!("error {}\n", error.replace('\n', " ")),
+                    }
+                }
+                Err(error) => format!("error bad request: {error}\n"),
+            }
+        }
+        (Some("transfers"), _) => {
+            let (reply, list) = oneshot::channel();
+            requests.send(PhoneRequest::Transfers { reply })?;
+            let mut response = String::new();
+            for view in list.await? {
+                response.push_str(&format!("transfer {}\n", transfer_json(&view)));
+            }
+            response + "end\n"
+        }
+        (Some(kind @ ("transfer-accept" | "transfer-decline" | "transfer-cancel")), id)
+            if !id.is_empty() =>
+        {
+            let action = match kind {
+                "transfer-accept" => FilesAction::Accept,
+                "transfer-decline" => FilesAction::Decline,
+                _ => FilesAction::Cancel,
+            };
+            let (reply, result) = oneshot::channel();
+            requests.send(PhoneRequest::TransferAction { id, action, reply })?;
+            match result.await? {
+                Ok(()) => "ok\n".to_string(),
+                Err(error) => format!("error {error}\n"),
+            }
+        }
         (Some("notification-setup"), _) => match &notifications {
             Some(notifications) => match notifications.setup().await {
                 Ok(setup) => format!("notifications {}\n", serde_json::to_string(&setup)?),
@@ -216,6 +380,48 @@ async fn handle_client(stream: UnixStream, context: ControlContext) -> Result<()
     Ok(())
 }
 
+fn transfer_json(view: &TransferView) -> String {
+    serde_json::json!({
+        "id": view.short_id(),
+        "phone": view.phone_name,
+        "direction": if view.incoming { "in" } else { "out" },
+        "state": view.state,
+        "files": view.files,
+        "done": view.done_bytes,
+        "total": view.total_bytes,
+    })
+    .to_string()
+}
+
+fn grants_reply(grants: &PhoneGrants) -> String {
+    let connected = if grants.connected { "yes" } else { "no" };
+    let mut reply = format!(
+        "device {}\nfingerprint {}\nconnected {connected}\n",
+        grants.name, grants.fingerprint
+    );
+    for (grant, held) in &grants.grants {
+        reply.push_str(&format!(
+            "grant {grant} {}\n",
+            if *held { "on" } else { "off" }
+        ));
+    }
+    reply + "end\n"
+}
+
+fn outcome_reply(outcome: &GrantOutcome) -> String {
+    let one_line = |text: &str| text.replace('\n', " ");
+    match outcome {
+        GrantOutcome::Ok { warning: None } => "ok\n".to_string(),
+        GrantOutcome::Ok {
+            warning: Some(warning),
+        } => format!("warning {}\nok\n", one_line(warning)),
+        GrantOutcome::RevokedNotSaved(error) => format!("revoked-not-saved {}\n", one_line(error)),
+        GrantOutcome::NotFound => "not-found\n".to_string(),
+        GrantOutcome::PinChanged => "pin-changed\n".to_string(),
+        GrantOutcome::Error(error) => format!("error {}\n", one_line(error)),
+    }
+}
+
 fn status_reply(status: &TrayStatus) -> String {
     let mut reply = format!("summary {}\n", status.summary);
     if let Some(peer) = &status.peer {
@@ -230,8 +436,182 @@ fn status_reply(status: &TrayStatus) -> String {
     reply + "end\n"
 }
 
+/// Sends one command line and collects the reply lines.
+async fn request_lines(request: &str) -> Result<Vec<String>> {
+    let path = socket_path().context("XDG_RUNTIME_DIR isn't set")?;
+    let stream = UnixStream::connect(&path).await.with_context(|| {
+        format!(
+            "can't reach the running receiver at {}; is edge-receiver-linux running?",
+            path.display()
+        )
+    })?;
+    let (reader, mut writer) = stream.into_split();
+    writer.write_all(format!("{request}\n").as_bytes()).await?;
+    let mut lines = BufReader::new(reader).lines();
+    let mut reply = Vec::new();
+    while let Some(line) = lines.next_line().await? {
+        reply.push(line);
+    }
+    Ok(reply)
+}
+
+/// Shows a device's grants; returns its name and key fingerprint.
+async fn show_grants(kind: &str, device: &str) -> Result<(String, String)> {
+    let (mut name, mut fingerprint) = (String::new(), String::new());
+    for line in request_lines(&format!("{kind} {device}")).await? {
+        let (keyword, value) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+        match keyword {
+            "device" => name = value.to_string(),
+            "fingerprint" => {
+                fingerprint = value.to_string();
+                println!("{name} ({fingerprint})");
+            }
+            "connected" if kind == "phone-grants" => println!("  connected: {value}"),
+            "connected" => {}
+            "grant" => println!("  {value}"),
+            "end" => {}
+            "not-found" => anyhow::bail!("nothing called {device} is paired"),
+            "error" => anyhow::bail!("{value}"),
+            other => anyhow::bail!("unexpected reply from the receiver: {other}"),
+        }
+    }
+    Ok((name, fingerprint))
+}
+
+/// Resolves the device, shows it, then changes the grant for that exact key.
+async fn change_grant(kind: &str, device: &str, grant: &str, state: GrantState) -> Result<()> {
+    let listing = if kind == "phone-grant" {
+        "phone-grants"
+    } else {
+        "peer-grants"
+    };
+    let (name, fingerprint) = show_grants(listing, device).await?;
+    let state = match state {
+        GrantState::On => "on",
+        GrantState::Off => "off",
+    };
+    let reply = request_lines(&format!("{kind} {grant} {state} {fingerprint} {name}")).await?;
+    for line in reply {
+        let (keyword, value) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+        match keyword {
+            "warning" => eprintln!("warning: {value}"),
+            "ok" => println!("{grant} is now {state} for {name}."),
+            "revoked-not-saved" => anyhow::bail!(
+                "{grant} is off for now, but the saved setting couldn't be updated: {value}"
+            ),
+            "not-found" => anyhow::bail!("{name} is no longer paired"),
+            "pin-changed" => anyhow::bail!("{name} was paired again with another key; try again"),
+            "error" => anyhow::bail!("{value}"),
+            other => anyhow::bail!("unexpected reply from the receiver: {other}"),
+        }
+    }
+    Ok(())
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Prints the transfers the receiver lists.
+async fn show_transfers() -> Result<()> {
+    let mut any = false;
+    for line in request_lines("transfers").await? {
+        let Some(json) = line.strip_prefix("transfer ") else {
+            continue;
+        };
+        let view: serde_json::Value = serde_json::from_str(json)?;
+        any = true;
+        let files = view["files"].as_array().map(Vec::len).unwrap_or(0);
+        let arrow = if view["direction"] == "in" {
+            "←"
+        } else {
+            "→"
+        };
+        println!(
+            "{}  {arrow} {}  {}/{}  {} file(s)  {}",
+            view["id"].as_str().unwrap_or("?"),
+            view["phone"].as_str().unwrap_or("?"),
+            human_bytes(view["done"].as_u64().unwrap_or(0)),
+            human_bytes(view["total"].as_u64().unwrap_or(0)),
+            files,
+            view["state"].as_str().unwrap_or(""),
+        );
+    }
+    if !any {
+        println!("No recent transfers.");
+    }
+    Ok(())
+}
+
 /// Runs a control command against the running receiver and prints the result.
 pub(crate) async fn run_client(command: ControlCommand) -> Result<()> {
+    match &command {
+        ControlCommand::SendFiles { device, paths } => {
+            let paths: Vec<PathBuf> = paths
+                .iter()
+                .map(|path| {
+                    std::fs::canonicalize(path)
+                        .with_context(|| format!("can't find {}", path.display()))
+                })
+                .collect::<Result<_>>()?;
+            let request = serde_json::json!({ "device": device, "paths": paths });
+            for line in request_lines(&format!("send-files {request}")).await? {
+                let (keyword, value) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+                match keyword {
+                    "queued" => println!(
+                        "Queued as {value}; it starts when {device} is connected. See `edge-receiver-linux transfers`."
+                    ),
+                    "error" => anyhow::bail!("{value}"),
+                    other => anyhow::bail!("unexpected reply from the receiver: {other}"),
+                }
+            }
+            return Ok(());
+        }
+        ControlCommand::Transfers => return show_transfers().await,
+        ControlCommand::TransferAccept { id }
+        | ControlCommand::TransferDecline { id }
+        | ControlCommand::TransferCancel { id } => {
+            let kind = match &command {
+                ControlCommand::TransferAccept { .. } => "transfer-accept",
+                ControlCommand::TransferDecline { .. } => "transfer-decline",
+                _ => "transfer-cancel",
+            };
+            for line in request_lines(&format!("{kind} {id}")).await? {
+                let (keyword, value) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+                match keyword {
+                    "ok" => println!("Done."),
+                    "error" => anyhow::bail!("{value}"),
+                    other => anyhow::bail!("unexpected reply from the receiver: {other}"),
+                }
+            }
+            return Ok(());
+        }
+        ControlCommand::PhoneGrants { device } => {
+            return show_grants("phone-grants", device).await.map(drop);
+        }
+        ControlCommand::PhoneGrant {
+            device,
+            grant,
+            state,
+        } => return change_grant("phone-grant", device, grant, *state).await,
+        ControlCommand::PeerGrant {
+            device,
+            grant,
+            state,
+        } => return change_grant("peer-grant", device, grant, *state).await,
+        _ => {}
+    }
     let path = socket_path().context("XDG_RUNTIME_DIR isn't set")?;
     let stream = UnixStream::connect(&path).await.with_context(|| {
         format!(
@@ -245,6 +625,14 @@ pub(crate) async fn run_client(command: ControlCommand) -> Result<()> {
         ControlCommand::PairPhone => "pair-phone".to_string(),
         ControlCommand::UnpairPhone { name } => format!("unpair-phone {name}"),
         ControlCommand::ListPhones => "list-phones".to_string(),
+        ControlCommand::PhoneGrants { .. }
+        | ControlCommand::PhoneGrant { .. }
+        | ControlCommand::PeerGrant { .. }
+        | ControlCommand::SendFiles { .. }
+        | ControlCommand::Transfers
+        | ControlCommand::TransferAccept { .. }
+        | ControlCommand::TransferDecline { .. }
+        | ControlCommand::TransferCancel { .. } => unreachable!("handled above"),
     };
     writer.write_all(format!("{request}\n").as_bytes()).await?;
 
@@ -371,6 +759,39 @@ mod tests {
         assert_eq!(
             lines.next_line().await.unwrap().unwrap(),
             "error unknown command"
+        );
+    }
+
+    #[tokio::test]
+    async fn grant_commands_take_names_with_spaces_and_report_typed_results() {
+        let (requests_tx, mut requests) = mpsc::unbounded_channel();
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(handle_client(server, test_context(requests_tx)));
+        let (reader, mut writer) = client.into_split();
+        writer
+            .write_all(b"phone-grant media off aa:bb CMF Phone 2 Pro\n")
+            .await
+            .unwrap();
+        let Some(PhoneRequest::SetGrant {
+            target,
+            expected,
+            grant,
+            enabled,
+            reply,
+        }) = requests.recv().await
+        else {
+            panic!("expected a SetGrant request");
+        };
+        assert_eq!(target, "CMF Phone 2 Pro");
+        assert_eq!(expected.as_deref(), Some("aa:bb"));
+        assert_eq!((grant.as_str(), enabled), ("media", false));
+        reply
+            .send(GrantOutcome::RevokedNotSaved("read-only".into()))
+            .unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        assert_eq!(
+            lines.next_line().await.unwrap().unwrap(),
+            "revoked-not-saved read-only"
         );
     }
 }

@@ -9,12 +9,14 @@ import type {
   Connection,
   Controller,
   FieldError,
+  FileTransfer,
   NotificationSetup,
   PairingCode,
   PhonePairingUpdate,
   SettingsDraft,
   SettingsView,
   Snapshot,
+  TransferAction,
   UiError,
   UiState
 } from './types';
@@ -25,7 +27,9 @@ export const backend = $state<{
   offlineConfig: string | null;
   /** Bumped when the backend says it's restarting, so pages reload settings. */
   restarts: number;
-}>({ connection: { status: 'connecting' }, snapshot: null, offlineConfig: null, restarts: 0 });
+  /** Recent file transfers with phones, newest first. */
+  transfers: FileTransfer[];
+}>({ connection: { status: 'connecting' }, snapshot: null, offlineConfig: null, restarts: 0, transfers: [] });
 
 let started = false;
 
@@ -41,7 +45,11 @@ export async function connectBackend(): Promise<void> {
       if (was !== 'connected') backend.restarts += 1;
     } else {
       backend.snapshot = null;
+      backend.transfers = [];
     }
+  });
+  await listen<FileTransfer[]>('backend://transfers', (event) => {
+    backend.transfers = event.payload;
   });
   await listen<Snapshot>('backend://snapshot', (event) => {
     backend.snapshot = event.payload;
@@ -50,6 +58,7 @@ export async function connectBackend(): Promise<void> {
   backend.connection = state.connection;
   backend.snapshot = state.snapshot;
   backend.offlineConfig = state.offline_config;
+  backend.transfers = state.transfers;
 }
 
 export function onPhonePairing(handler: (update: PhonePairingUpdate) => void) {
@@ -87,5 +96,14 @@ export const actions = {
   openLog: () => invoke<void>('open_log'),
   openPhonePairing: () => invoke<void>('open_phone_pairing'),
   sendClipboardToPhone: (fingerprint: string) => invoke<string>('send_clipboard_to_phone', { fingerprint }),
-  stopPhoneView: (fingerprint: string) => invoke<void>('stop_phone_view', { fingerprint })
+  stopPhoneView: (fingerprint: string) => invoke<void>('stop_phone_view', { fingerprint }),
+  /** Opens the desktop's file chooser; null if it was cancelled. */
+  sendFilesToPhone: (fingerprint: string, name: string) =>
+    invoke<string | null>('send_files_to_phone', { fingerprint, name }),
+  chooseDownloadFolder: () => invoke<string | null>('choose_download_folder'),
+  transferAction: (id: string, action: TransferAction) => invoke<void>('transfer_action', { id, action }),
+  setFilesAutoAccept: (enabled: boolean) => invoke<void>('set_files_auto_accept', { enabled }),
+  /** A received file by index, or the folder with no index. */
+  openReceived: (id: string, index?: number) => invoke<void>('open_received', { id, index: index ?? null }),
+  closeFilesPopup: () => invoke<void>('close_files_popup')
 };

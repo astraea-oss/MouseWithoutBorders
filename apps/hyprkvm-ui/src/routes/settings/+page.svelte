@@ -43,6 +43,23 @@
     await run(() => actions.unpairPhone(name), `Removed ${name}`);
   }
 
+  // ---- Files ----------------------------------------------------------------
+
+  async function browseFolder() {
+    await run(async () => {
+      const folder = await actions.chooseDownloadFolder();
+      if (folder && draft) draft.files_download_dir = folder;
+    });
+  }
+
+  /** Home as ~, which is how the field is usually written. */
+  const home = $derived(conn.status === 'connected' ? conn.hello.config_path.match(/^\/home\/[^/]+/)?.[0] ?? '' : '');
+  const folderShown = $derived.by(() => {
+    const dir = draft?.files_download_dir.trim() ?? '';
+    if (!dir) return 'Downloads/hyprKvm';
+    return home && dir.startsWith(home + '/') ? '~' + dir.slice(home.length) : dir;
+  });
+
   // ---- Notifications -----------------------------------------------------
 
   function setSharedHistory(enabled: boolean) {
@@ -210,6 +227,39 @@
             {/if}
             <div class="r one"><span><Pill small disabled={!online} onclick={() => run(actions.openPhonePairing)}>+ Add phone</Pill></span></div>
           </Card>
+
+          {#if draft}
+            <Card class="c">
+              <Label>Files from phones</Label>
+              <div class="r">
+                <span>Save to</span>
+                <span class="ctl">
+                  <span class="folder" class:bad={settings.fieldError('files_download_dir')} title={draft.files_download_dir || 'the default folder'}>
+                    {tail(folderShown, 34)}
+                  </span>
+                  <Pill small variant="ghost" onclick={browseFolder}>Browse…</Pill>
+                  {#if draft.files_download_dir.trim()}
+                    <Pill small variant="ghost" onclick={() => draft && (draft.files_download_dir = '')}>Default</Pill>
+                  {/if}
+                  {#if settings.fieldError('files_download_dir')}<span class="err">{settings.fieldError('files_download_dir')}</span>{/if}
+                </span>
+              </div>
+              <div class="r">
+                <span>Ask first</span>
+                <span class="ctl">
+                  <Switch
+                    label="Ask before saving files from phones"
+                    checked={draft.files_ask}
+                    onchange={(value) => draft && (draft.files_ask = value)}
+                  />
+                  <span class="hint">{draft.files_ask ? 'a popup asks before anything is saved' : 'saved straight away'}</span>
+                </span>
+              </div>
+              {#if (snap?.phones ?? []).some((phone) => !phone.files && phone.connected)}
+                <div class="r one"><span class="hint">A phone needs permission first: tick File transfer under it in the tray menu.</span></div>
+              {/if}
+            </Card>
+          {/if}
         {/if}
       </div>
 

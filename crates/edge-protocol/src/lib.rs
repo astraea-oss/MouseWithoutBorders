@@ -1,4 +1,9 @@
 use edge_common::Role;
+
+pub mod outbox;
+pub mod scheduler;
+
+pub use scheduler::{ImageTransferSchedule, MAX_HIGH_PRIORITY_FRAMES_BEFORE_IMAGE_CHUNK};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -59,6 +64,38 @@ pub const PHONE_WINDOW_TYPING_EXTENSION: &str = "phone-window-typing-v1";
 /// Both peers, with [`PHONE_WINDOW_VIDEO_EXTENSION`]: the phone can switch a
 /// video view between Text and Media mode ([`PhoneEvent::RemoteVideoMode`]).
 pub const PHONE_WINDOW_VIDEO_MODES_EXTENSION: &str = "phone-window-video-modes-v1";
+/// Both peers: the receiver reports the phone's grants with
+/// [`PhoneEvent::GrantsChanged`] at admission and after every change, instead
+/// of closing the session so the phone reconnects.
+pub const PHONE_GRANTS_EXTENSION: &str = "phone-grants-v1";
+/// Both peers: the phone sees and controls the computer's media players
+/// (`Media*` [`PhoneEvent`]s). Needs the phone's `media` grant.
+pub const MEDIA_REMOTE_EXTENSION: &str = "media-remote-v1";
+/// Both peers: the computer sees and controls the phone's media players. The
+/// same `Media*` messages flow the other way: the receiver sends
+/// `MediaSubscribe`, `MediaCommand` and `MediaArtworkRequest`; the phone
+/// sends `MediaSnapshot`, `MediaState`, `MediaArtwork` and
+/// `MediaCommandResult`. The direction says which feature a message belongs
+/// to. Needs the phone's `media` grant, and the phone's own opt-in.
+pub const MEDIA_REMOTE_REVERSE_EXTENSION: &str = "media-remote-reverse-v1";
+/// Both peers: files move over this session (`File*` [`PhoneEvent`]s).
+/// Needs the phone's `files` grant.
+pub const FILE_TRANSFER_EXTENSION: &str = "file-transfer-v1";
+/// The sender understands [`FileOutcome::Duplicate`]: a file the receiver
+/// already had, byte for byte, so it kept that copy instead of a new one.
+/// Without it the receiver still skips the copy but reports `Committed`.
+pub const FILE_DUPLICATES_EXTENSION: &str = "file-transfer-duplicates-v1";
+/// File chunk payload.
+pub const FILE_CHUNK_BYTES: usize = 56 * 1024;
+/// Offer and replay pages are filled up to about this encoded size.
+pub const FILE_PAGE_BYTES: usize = 48 * 1024;
+/// Longest file name, in UTF-8 bytes, and MIME type.
+pub const FILE_NAME_MAX_BYTES: usize = 255;
+pub const FILE_MIME_MAX_BYTES: usize = 127;
+/// Artwork chunk payload, like remote view chunks.
+pub const MEDIA_ARTWORK_CHUNK_BYTES: usize = 56 * 1024;
+/// Largest artwork thumbnail.
+pub const MEDIA_ARTWORK_MAX_BYTES: usize = 96 * 1024;
 /// One encoded video frame, after reassembly (a keyframe of a large window).
 pub const REMOTE_VIDEO_MAX_FRAME: usize = 2 * 1024 * 1024;
 
@@ -304,6 +341,325 @@ pub enum PhoneEvent {
         view_id: u64,
         media: bool,
     },
+    /// Receiver → phone, with [`PHONE_GRANTS_EXTENSION`]: everything this phone
+    /// may now use, by name (`clipboard`, `media`, …). Sent at admission and
+    /// after each change; `generation` only grows within a receiver's run.
+    GrantsChanged {
+        features: Vec<String>,
+        generation: u64,
+    },
+    /// Phone → receiver, with [`MEDIA_REMOTE_EXTENSION`]: how much media
+    /// state to send. Answered with a [`PhoneEvent::MediaSnapshot`].
+    MediaSubscribe {
+        mode: MediaSubscription,
+    },
+    /// Receiver → phone: every player, after each subscribe and whenever the
+    /// set of players changes. A new `epoch` replaces everything the phone
+    /// holds; anything carrying another epoch is ignored. A `MediaState`
+    /// for each player follows.
+    MediaSnapshot {
+        epoch: u64,
+        players: Vec<MediaPlayer>,
+        /// The player the computer would pick; the phone's own choice wins
+        /// while that player exists.
+        suggested: Option<u64>,
+    },
+    /// Receiver → phone: one player's state, sent on change.
+    MediaState {
+        epoch: u64,
+        state: MediaPlayerState,
+    },
+    /// Receiver → phone: part of an artwork thumbnail (a JPEG), in order
+    /// from offset 0, one chunk between other frames. `hash` is the SHA-256
+    /// of the whole thumbnail.
+    MediaArtwork {
+        hash: [u8; 32],
+        offset: u32,
+        total_bytes: u32,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+    },
+    /// Phone → receiver: send this thumbnail again (cache lost, reconnect).
+    MediaArtworkRequest {
+        hash: [u8; 32],
+    },
+    /// Phone → receiver: control a player.
+    MediaCommand {
+        request_id: u64,
+        player_id: u64,
+        command: MediaCommandKind,
+    },
+    /// Receiver → phone: how a `MediaCommand` went. `None` is success.
+    MediaCommandResult {
+        request_id: u64,
+        error: Option<MediaCommandError>,
+    },
+    /// Receiver of files → sender, with [`FILE_TRANSFER_EXTENSION`]: where
+    /// files go and the limits. Sent after negotiation and on change.
+    FilesInfo {
+        /// Display text only, e.g. "Downloads/hyprKvm on Tera".
+        destination_label: String,
+        max_file_bytes: u64,
+        max_batch_files: u32,
+        mode: FilesMode,
+    },
+    /// Sender → receiver: a batch begins. `transfer_id` is random; offering
+    /// the same id again resumes it.
+    FileOfferStart {
+        transfer_id: [u8; 16],
+        file_count: u32,
+        total_bytes: u64,
+        /// SHA-256 of the canonical manifest (see [`manifest_bytes`]).
+        manifest_sha256: [u8; 32],
+    },
+    /// Sender → receiver: the next manifest entries, in index order.
+    FileOfferPage {
+        transfer_id: [u8; 16],
+        entries: Vec<ManifestEntry>,
+    },
+    /// Sender → receiver: the manifest is complete.
+    FileOfferEnd {
+        transfer_id: [u8; 16],
+    },
+    /// Receiver → sender.
+    FileDecision {
+        transfer_id: [u8; 16],
+        outcome: FileDecisionOutcome,
+    },
+    /// Receiver → sender, for a re-offered transfer: where each file stands.
+    FileReplayPage {
+        transfer_id: [u8; 16],
+        results: Vec<ReplayEntry>,
+    },
+    /// Receiver → sender: every replay state was sent; credit may follow.
+    FileReplayEnd {
+        transfer_id: [u8; 16],
+    },
+    /// Receiver → sender: permission to send this many more bytes.
+    FileCredit {
+        transfer_id: [u8; 16],
+        bytes: u64,
+    },
+    /// Sender → receiver: file data, strictly in order, within credit.
+    FileChunk {
+        transfer_id: [u8; 16],
+        index: u32,
+        offset: u64,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+    },
+    /// Sender → receiver: one file is complete.
+    FileDone {
+        transfer_id: [u8; 16],
+        index: u32,
+        sha256: [u8; 32],
+    },
+    /// Receiver → sender: how one file ended.
+    FileResult {
+        transfer_id: [u8; 16],
+        index: u32,
+        outcome: FileOutcome,
+    },
+    /// Either way: the transfer ends.
+    FileCancel {
+        transfer_id: [u8; 16],
+        reason: FileCancelReason,
+    },
+    /// Sender → receiver while sending: measures control-lane round trips.
+    FileProbe {
+        nonce: u64,
+    },
+    FileProbeAck {
+        nonce: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilesMode {
+    Ask,
+    AutoAccept,
+}
+
+/// One file in an offer. Serialized as an array in this field order, which
+/// the manifest hash depends on: never reorder or add fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestEntry {
+    pub index: u32,
+    pub name: String,
+    pub size: u64,
+    pub mime: String,
+    pub modified_ms: u64,
+}
+
+/// The canonical manifest encoding: the entries in index order, structs as
+/// arrays (`rmp_serde::to_vec`). Its SHA-256 is `manifest_sha256`.
+pub fn manifest_bytes(entries: &[ManifestEntry]) -> Vec<u8> {
+    rmp_serde::to_vec(entries).expect("manifest entries always encode")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileDecisionOutcome {
+    Accepted,
+    Rejected(FileRejection),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileRejection {
+    NotPermitted,
+    Declined,
+    TimedOut,
+    TooLarge,
+    NoSpace,
+    Busy,
+    BadManifest,
+    CannotAsk,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayEntry {
+    pub index: u32,
+    pub state: ReplayState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplayState {
+    Committed { display_name: String },
+    ResumeAt { offset: u64 },
+    Start,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileOutcome {
+    Committed {
+        display_name: String,
+    },
+    HashMismatch,
+    WriteFailed,
+    Cancelled,
+    /// Already there as `display_name`; nothing new was saved. Only sent to a
+    /// peer that advertises [`FILE_DUPLICATES_EXTENSION`].
+    Duplicate {
+        display_name: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileCancelReason {
+    /// A person cancelled it.
+    Cancelled,
+    /// 30 s without credit or data.
+    Stalled,
+    /// The source file changed since it was offered.
+    SourceChanged,
+    /// The source can no longer be read.
+    SourceUnavailable,
+    /// A chunk outside credit, out of order or for an unknown file.
+    ProtocolError,
+    /// The files grant was revoked.
+    Revoked,
+    NoSpace,
+    WriteFailed,
+}
+
+/// How much media state a phone wants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaSubscription {
+    Off,
+    /// State changes only: for the lock screen while the app is closed.
+    Background,
+    /// The media page is visible: also correct position drift.
+    Foreground,
+}
+
+/// A player in a [`PhoneEvent::MediaSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaPlayer {
+    /// Scoped to the session; never reused within it.
+    pub player_id: u64,
+    /// The application's name, at most 64 bytes.
+    pub app_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaPlaybackStatus {
+    Playing,
+    Paused,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaLoop {
+    None,
+    Track,
+    Playlist,
+}
+
+/// What a player supports. The phone shows only these controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MediaCapabilities {
+    pub play: bool,
+    pub pause: bool,
+    pub next: bool,
+    pub previous: bool,
+    pub seek: bool,
+    pub shuffle: bool,
+    pub loop_mode: bool,
+    pub volume: bool,
+}
+
+/// One player's state. Text is UTF-8, cut at character boundaries: title and
+/// album to 256 bytes, all artists together to 256.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaPlayerState {
+    pub player_id: u64,
+    /// Changes with the track. A seek names the token it was aimed at.
+    pub track_token: u64,
+    pub status: MediaPlaybackStatus,
+    pub title: String,
+    pub artists: Vec<String>,
+    pub album: String,
+    pub length_us: Option<u64>,
+    /// Position when the frame was sent. The phone anchors it to its own
+    /// clock on receipt and advances it at `rate_permille` while playing.
+    pub position_us: u64,
+    /// Playback rate in thousandths; 1000 is normal speed.
+    pub rate_permille: u32,
+    /// SHA-256 of the artwork thumbnail, once there is one.
+    pub art_hash: Option<[u8; 32]>,
+    pub shuffle: Option<bool>,
+    pub loop_mode: Option<MediaLoop>,
+    /// 0–1000.
+    pub volume_permille: Option<u16>,
+    pub capabilities: MediaCapabilities,
+}
+
+/// Play and Pause are separate: a toggle could invert the state when a
+/// callback arrives late.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaCommandKind {
+    Play,
+    Pause,
+    Next,
+    Previous,
+    /// Absolute. `track_token` is the track's token when the scrub started.
+    SeekTo {
+        track_token: u64,
+        position_us: u64,
+    },
+    SetShuffle(bool),
+    SetLoop(MediaLoop),
+    /// 0–1000.
+    SetVolume(u16),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaCommandError {
+    UnknownPlayer,
+    NotSupported,
+    TrackChanged,
+    PermissionDenied,
+    RateLimited,
+    Failed(String),
 }
 
 /// One JPEG, small enough for a single encrypted message. No queued video backlog.

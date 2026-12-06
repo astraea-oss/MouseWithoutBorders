@@ -39,6 +39,18 @@ pub enum CryptoError {
     PacketTooLarge(u32),
     #[error("peer fingerprint mismatch: expected {expected}, got {actual}")]
     FingerprintMismatch { expected: String, actual: String },
+    /// The new file replaced the old one, but syncing its directory failed,
+    /// so the rename may not survive a crash. The file holds the **new**
+    /// contents and will probably load on restart.
+    #[error("saved, but durability is unconfirmed: {0}")]
+    ReplacedUnsynced(std::io::Error),
+}
+
+impl CryptoError {
+    /// Whether a failed save still left the new contents in place.
+    pub fn file_replaced(&self) -> bool {
+        matches!(self, Self::ReplacedUnsynced(_))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, CryptoError>;
@@ -115,6 +127,23 @@ pub struct PinStore {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedPeer {
     pub fingerprint: String,
+    /// Grants for this computer, as strings (see [`PinnedPhone::extra_features`]
+    /// for why). The first is [`GRANT_FILES`].
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub features: BTreeSet<String>,
+}
+
+impl PinnedPeer {
+    pub fn new(fingerprint: impl Into<String>) -> Self {
+        Self {
+            fingerprint: fingerprint.into(),
+            features: BTreeSet::new(),
+        }
+    }
+
+    pub fn allows(&self, grant: &str) -> bool {
+        self.features.contains(grant)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +151,65 @@ pub struct PinnedPhone {
     pub fingerprint: String,
     #[serde(default = "PhoneFeature::legacy")]
     pub allowed_features: BTreeSet<PhoneFeature>,
+    /// Grants added after [`PhoneFeature`] shipped. `allowed_features` is a
+    /// closed enum, so an older binary that met a new variant there would
+    /// fail to load the whole pin store; strings here are ignored by older
+    /// binaries instead, and unknown values are kept but grant nothing.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub extra_features: BTreeSet<String>,
+}
+
+/// Media remote: see and control the computer's media players.
+pub const GRANT_MEDIA: &str = "media";
+/// File transfer.
+pub const GRANT_FILES: &str = "files";
+/// The string grants a phone may hold. Others are kept but grant nothing.
+pub const PHONE_GRANTS: [&str; 2] = [GRANT_MEDIA, GRANT_FILES];
+/// The string grants a computer pin may hold.
+pub const PEER_GRANTS: [&str; 1] = [GRANT_FILES];
+
+impl PinnedPhone {
+    pub fn new(
+        fingerprint: impl Into<String>,
+        allowed_features: BTreeSet<PhoneFeature>,
+        extra_features: BTreeSet<String>,
+    ) -> Self {
+        Self {
+            fingerprint: fingerprint.into(),
+            allowed_features,
+            extra_features,
+        }
+    }
+
+    /// What a newly paired phone gets: everything.
+    pub fn new_pairing(fingerprint: impl Into<String>) -> Self {
+        Self::new(
+            fingerprint,
+            PhoneFeature::all(),
+            PHONE_GRANTS.iter().map(|grant| grant.to_string()).collect(),
+        )
+    }
+
+    pub fn allows(&self, grant: &str) -> bool {
+        self.extra_features.contains(grant)
+    }
+
+    /// Every grant this phone holds, by name: the enum's lowercase names
+    /// followed by the known string grants. Unknown strings are left out.
+    pub fn grant_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .allowed_features
+            .iter()
+            .map(|feature| feature.name().to_string())
+            .collect();
+        names.extend(
+            PHONE_GRANTS
+                .iter()
+                .filter(|grant| self.allows(grant))
+                .map(|grant| grant.to_string()),
+        );
+        names
+    }
 }
 
 /// What a paired phone may use. Enforced by the receiver in both directions.
@@ -150,6 +238,18 @@ impl PhoneFeature {
         features.insert(Self::RemoteInput);
         features
     }
+
+    /// The name used in pin files.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::WindowFocus => "windowfocus",
+            Self::RemoteView => "remoteview",
+            Self::RemoteInput => "remoteinput",
+            Self::Clipboard => "clipboard",
+            Self::Notifications => "notifications",
+            Self::Audio => "audio",
+        }
+    }
 }
 
 impl PinStore {
@@ -165,6 +265,21 @@ impl PinStore {
         write_atomic(path.as_ref(), toml::to_string_pretty(self)?, false).await
     }
 
+    /// [`Self::save`], failing at `fault` instead of completing. For tests of
+    /// save-failure handling.
+    #[doc(hidden)]
+    pub async fn save_with_fault(&self, path: impl AsRef<Path>, fault: SaveFault) -> Result<()> {
+        let path = path.as_ref().to_path_buf();
+        let contents = toml::to_string_pretty(self)?;
+        tokio::task::spawn_blocking(move || {
+            write_atomic_with(&path, false, Some(fault), |file| {
+                file.write_all(contents.as_bytes())
+            })
+        })
+        .await
+        .map_err(|err| CryptoError::Io(std::io::Error::other(err)))?
+    }
+
     pub fn status(&self, peer: &str, fingerprint: &str) -> PinStatus {
         match self.peers.get(peer) {
             Some(pinned) if pinned.fingerprint == fingerprint => PinStatus::Trusted,
@@ -175,11 +290,22 @@ impl PinStore {
         }
     }
 
+    /// Pins a computer. Re-pinning the same key keeps its grants; a new key
+    /// starts with none.
     pub fn pin(&mut self, peer: impl Into<String>, fingerprint: impl Into<String>) {
+        let peer = peer.into();
+        let fingerprint = fingerprint.into();
+        let features = self
+            .peers
+            .get(&peer)
+            .filter(|pinned| pinned.fingerprint == fingerprint)
+            .map(|pinned| pinned.features.clone())
+            .unwrap_or_default();
         self.peers.insert(
-            peer.into(),
+            peer,
             PinnedPeer {
-                fingerprint: fingerprint.into(),
+                fingerprint,
+                features,
             },
         );
     }
@@ -198,19 +324,24 @@ impl PinStore {
         self.phones.get(phone)
     }
 
-    pub fn pin_phone(
-        &mut self,
-        phone: impl Into<String>,
-        fingerprint: impl Into<String>,
-        allowed_features: BTreeSet<PhoneFeature>,
-    ) {
-        self.phones.insert(
-            phone.into(),
-            PinnedPhone {
-                fingerprint: fingerprint.into(),
-                allowed_features,
-            },
-        );
+    pub fn pin_phone(&mut self, phone: impl Into<String>, pinned: PinnedPhone) {
+        self.phones.insert(phone.into(), pinned);
+    }
+
+    /// The phone pinned with this key, and its name.
+    pub fn phone_by_fingerprint(&self, fingerprint: &str) -> Option<(&str, &PinnedPhone)> {
+        self.phones
+            .iter()
+            .find(|(_, pinned)| pinned.fingerprint == fingerprint)
+            .map(|(name, pinned)| (name.as_str(), pinned))
+    }
+
+    /// The computer pinned with this key, and its name.
+    pub fn peer_by_fingerprint(&self, fingerprint: &str) -> Option<(&str, &PinnedPeer)> {
+        self.peers
+            .iter()
+            .find(|(_, pinned)| pinned.fingerprint == fingerprint)
+            .map(|(name, pinned)| (name.as_str(), pinned))
     }
 
     pub fn remove_phone(&mut self, phone: &str) -> Option<PinnedPhone> {
@@ -518,15 +649,28 @@ fn remote_static_fingerprint(noise: &snow::HandshakeState) -> Result<String> {
 async fn write_atomic(path: &Path, contents: String, private: bool) -> Result<()> {
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
-        write_atomic_with(&path, private, |file| file.write_all(contents.as_bytes()))
+        write_atomic_with(&path, private, None, |file| {
+            file.write_all(contents.as_bytes())
+        })
     })
     .await
     .map_err(|err| CryptoError::Io(std::io::Error::other(err)))?
 }
 
+/// Where [`PinStore::save_with_fault`] fails.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveFault {
+    /// Before the rename: the old file is untouched.
+    BeforeRename,
+    /// After the rename, at the directory sync.
+    DirectorySync,
+}
+
 fn write_atomic_with(
     path: &Path,
     private: bool,
+    fault: Option<SaveFault>,
     write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> Result<()> {
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -560,16 +704,26 @@ fn write_atomic_with(
         write(&mut file)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temp, path)?;
-        // Persist the rename itself; Windows has no directory handles to sync.
+        if fault == Some(SaveFault::BeforeRename) {
+            return Err(std::io::Error::other("injected failure before rename"));
+        }
+        std::fs::rename(&temp, path)
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(CryptoError::Io(error));
+    }
+    // Persist the rename itself; Windows has no directory handles to sync.
+    // From here on the file holds the new contents, whatever happens.
+    let synced = (|| {
+        if fault == Some(SaveFault::DirectorySync) {
+            return Err(std::io::Error::other("injected directory sync failure"));
+        }
         #[cfg(unix)]
         std::fs::File::open(parent)?.sync_all()?;
         Ok(())
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result.map_err(CryptoError::Io)
+    synced.map_err(CryptoError::ReplacedUnsynced)
 }
 
 fn vec_to_key(bytes: Vec<u8>) -> Result<[u8; 32]> {
@@ -641,8 +795,11 @@ mod tests {
         store.pin("Pixel", "pc-key");
         store.pin_phone(
             "Pixel",
-            "phone-key",
-            BTreeSet::from([PhoneFeature::Clipboard]),
+            PinnedPhone::new(
+                "phone-key",
+                BTreeSet::from([PhoneFeature::Clipboard]),
+                BTreeSet::new(),
+            ),
         );
         store.save(&path).await.unwrap();
 
@@ -701,7 +858,7 @@ mod tests {
         store.save(&path).await.unwrap();
         let before = std::fs::read_to_string(&path).unwrap();
 
-        let result = write_atomic_with(&path, false, |file| {
+        let result = write_atomic_with(&path, false, None, |file| {
             file.write_all(b"[peers.windo")?;
             Err(std::io::Error::other("simulated crash mid-write"))
         });
@@ -712,6 +869,133 @@ mod tests {
         assert_eq!(entries.len(), 1, "the partial temp file should be removed");
         let loaded = PinStore::load_or_default(&path).await.unwrap();
         assert_eq!(loaded.status("windows", "existing"), PinStatus::Trusted);
+    }
+
+    /// The pin structs as the last release (before string grants) defined
+    /// them, to check the downgrade contract without building that release.
+    mod last_release {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use serde::{Deserialize, Serialize};
+
+        use crate::PhoneFeature;
+
+        #[derive(Debug, Serialize, Deserialize)]
+        pub struct PinStore {
+            #[serde(default)]
+            pub peers: BTreeMap<String, PinnedPeer>,
+            #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+            pub phones: BTreeMap<String, PinnedPhone>,
+        }
+
+        #[derive(Debug, Serialize, Deserialize)]
+        pub struct PinnedPeer {
+            pub fingerprint: String,
+        }
+
+        #[derive(Debug, Serialize, Deserialize)]
+        pub struct PinnedPhone {
+            pub fingerprint: String,
+            #[serde(default = "PhoneFeature::legacy")]
+            pub allowed_features: BTreeSet<PhoneFeature>,
+        }
+    }
+
+    #[test]
+    fn string_grants_round_trip_and_unknown_ones_are_kept_but_inert() {
+        let mut store = PinStore::default();
+        let mut phone = PinnedPhone::new_pairing("phone-key");
+        phone.extra_features.insert("teleport".to_string());
+        store.pin_phone("Pixel", phone);
+        store.pin("Desk", "pc-key");
+        store
+            .peers
+            .get_mut("Desk")
+            .unwrap()
+            .features
+            .insert(GRANT_FILES.to_string());
+
+        let text = toml::to_string_pretty(&store).unwrap();
+        let loaded: PinStore = toml::from_str(&text).unwrap();
+        let phone = loaded.phone("Pixel").unwrap();
+        assert!(phone.allows(GRANT_MEDIA) && phone.allows(GRANT_FILES));
+        assert!(phone.extra_features.contains("teleport"));
+        assert!(!phone.grant_names().contains(&"teleport".to_string()));
+        assert!(phone.grant_names().contains(&"clipboard".to_string()));
+        assert!(loaded.peers["Desk"].allows(GRANT_FILES));
+    }
+
+    #[test]
+    fn repinning_a_computer_keeps_grants_only_for_the_same_key() {
+        let mut store = PinStore::default();
+        store.pin("Desk", "first");
+        store
+            .peers
+            .get_mut("Desk")
+            .unwrap()
+            .features
+            .insert(GRANT_FILES.to_string());
+        store.pin("Desk", "first");
+        assert!(store.peers["Desk"].allows(GRANT_FILES));
+        store.pin("Desk", "second");
+        assert!(!store.peers["Desk"].allows(GRANT_FILES));
+    }
+
+    #[test]
+    fn last_release_loads_new_pins_and_its_rewrite_drops_new_grants() {
+        let mut store = PinStore::default();
+        store.pin_phone("Pixel", PinnedPhone::new_pairing("phone-key"));
+        store.pin("Desk", "pc-key");
+        store
+            .peers
+            .get_mut("Desk")
+            .unwrap()
+            .features
+            .insert(GRANT_FILES.to_string());
+        let new_text = toml::to_string_pretty(&store).unwrap();
+
+        // The old binary loads the new file and rewrites it.
+        let old: last_release::PinStore = toml::from_str(&new_text).unwrap();
+        assert_eq!(old.phones["Pixel"].allowed_features, PhoneFeature::all());
+        let old_text = toml::to_string_pretty(&old).unwrap();
+
+        // The new binary loads that rewrite: everything but the string
+        // grants survives, so the downgrade failed closed.
+        let reloaded: PinStore = toml::from_str(&old_text).unwrap();
+        let phone = reloaded.phone("Pixel").unwrap();
+        assert_eq!(phone.fingerprint, "phone-key");
+        assert_eq!(phone.allowed_features, PhoneFeature::all());
+        assert!(phone.extra_features.is_empty());
+        assert_eq!(reloaded.peers["Desk"].fingerprint, "pc-key");
+        assert!(reloaded.peers["Desk"].features.is_empty());
+    }
+
+    #[tokio::test]
+    async fn save_faults_say_whether_the_file_was_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins.toml");
+        let mut store = PinStore::default();
+        store.pin("Desk", "old");
+        store.save(&path).await.unwrap();
+        store.pin("Desk", "new");
+
+        let before = store
+            .save_with_fault(&path, SaveFault::BeforeRename)
+            .await
+            .unwrap_err();
+        assert!(!before.file_replaced());
+        let loaded = PinStore::load_or_default(&path).await.unwrap();
+        assert_eq!(loaded.status("Desk", "old"), PinStatus::Trusted);
+
+        let after = store
+            .save_with_fault(&path, SaveFault::DirectorySync)
+            .await
+            .unwrap_err();
+        assert!(after.file_replaced());
+        let loaded = PinStore::load_or_default(&path).await.unwrap();
+        assert_eq!(loaded.status("Desk", "new"), PinStatus::Trusted);
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "no temp files are left behind");
     }
 
     #[cfg(unix)]

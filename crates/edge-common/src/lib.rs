@@ -91,6 +91,93 @@ pub struct AppConfig {
     pub phone: PhoneConfig,
     #[serde(default, skip_serializing_if = "NotificationConfig::is_default")]
     pub notifications: NotificationConfig,
+    #[serde(default, skip_serializing_if = "MediaConfig::is_default")]
+    pub media: MediaConfig,
+    #[serde(default, skip_serializing_if = "FilesConfig::is_default")]
+    pub files: FilesConfig,
+}
+
+/// File transfer with phones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilesConfig {
+    pub enabled: bool,
+    /// Where received files go; `~` is the home directory. Empty means the
+    /// XDG download directory's `hyprKvm` folder.
+    pub download_dir: String,
+    pub max_file_bytes: u64,
+    /// Accept files from phones that hold the files grant without asking.
+    /// Off by default: hyprKvm's Files popup (or `transfer-accept`) asks.
+    pub auto_accept_phones: bool,
+}
+
+impl Default for FilesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            download_dir: String::new(),
+            max_file_bytes: 4 * 1024 * 1024 * 1024,
+            auto_accept_phones: false,
+        }
+    }
+}
+
+impl FilesConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The folder received files go into.
+    pub fn download_path(&self) -> PathBuf {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let configured = self.download_dir.trim();
+        if configured.is_empty() {
+            return xdg_download_dir(&home).join("hyprKvm");
+        }
+        match configured.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None if configured == "~" => home,
+            None => PathBuf::from(configured),
+        }
+    }
+}
+
+/// `XDG_DOWNLOAD_DIR` from `user-dirs.dirs`, else `~/Downloads`.
+fn xdg_download_dir(home: &Path) -> PathBuf {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let from_file = std::fs::read_to_string(config.join("user-dirs.dirs"))
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let value = line.trim().strip_prefix("XDG_DOWNLOAD_DIR=")?;
+                let value = value.trim_matches('"');
+                Some(match value.strip_prefix("$HOME") {
+                    Some(rest) => home.join(rest.trim_start_matches('/')),
+                    None => PathBuf::from(value),
+                })
+            })
+        });
+    from_file.unwrap_or_else(|| home.join("Downloads"))
+}
+
+/// The phone media remote.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaConfig {
+    /// Fetch `https` artwork that players name by URL (streaming services,
+    /// browsers). Off by default: it makes this computer contact the image's
+    /// server. Only public addresses are fetched.
+    pub fetch_remote_artwork: bool,
+}
+
+impl MediaConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Explicit membership in a single-coordinator notification set.
@@ -344,6 +431,10 @@ struct ConfigFile {
     phone: PhoneConfig,
     #[serde(default)]
     notifications: NotificationConfig,
+    #[serde(default)]
+    media: MediaConfig,
+    #[serde(default)]
+    files: FilesConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -484,6 +575,8 @@ impl ConfigFile {
             audio,
             phone: self.phone,
             notifications: self.notifications,
+            media: self.media,
+            files: self.files,
         }
     }
 }
@@ -521,6 +614,8 @@ impl AppConfig {
             },
             phone: PhoneConfig::default(),
             notifications: NotificationConfig::default(),
+            media: MediaConfig::default(),
+            files: FilesConfig::default(),
         }
     }
 
@@ -544,6 +639,8 @@ impl AppConfig {
             audio: AudioConfig::default(),
             phone: PhoneConfig::default(),
             notifications: NotificationConfig::default(),
+            media: MediaConfig::default(),
+            files: FilesConfig::default(),
         }
     }
 
