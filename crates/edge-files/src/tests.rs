@@ -12,7 +12,7 @@ use crate::{
     manifest::Limits,
     receiver::{self, Config, Receiver},
     sender::{self, OutgoingFile, Sender, Source},
-    storage::{MemStorage, Storage},
+    storage::MemStorage,
 };
 
 const PEER: &str = "aa:bb:cc:dd";
@@ -715,7 +715,7 @@ fn a_crash_while_creating_the_download_directory_is_recovered() {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod real {
     use super::*;
-    use crate::storage::RealStorage;
+    use crate::storage::{RealStorage, Storage};
 
     #[test]
     fn real_storage_never_overwrites_and_refuses_a_symlinked_partial_dir() {
