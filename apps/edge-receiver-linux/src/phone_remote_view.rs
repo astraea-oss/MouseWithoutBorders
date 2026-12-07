@@ -396,14 +396,23 @@ async fn run_video(
     loop {
         let wake = udp.as_ref().and_then(crate::phone_remote_udp::Stream::wake);
         tokio::select! {
-            Some(cap) = async {
+            // Every report must end this select, even one that changes
+            // nothing: a `Some(cap) =` pattern would only disable the branch,
+            // leaving the resends it asked for (and later reports) waiting
+            // for some other branch, past the phone's frame deadline.
+            cap = async {
                 match udp.as_mut() {
                     Some(stream) => stream.receive(&mut datagram).await,
                     None => std::future::pending().await,
                 }
             } => {
+                if let Some(stream) = udp.as_mut() {
+                    stream.flush().await;
+                }
                 // Rate control moved the encoder's bitrate cap.
-                restart(Some(cap));
+                if let Some(cap) = cap {
+                    restart(Some(cap));
+                }
             }
             _ = async {
                 match wake {

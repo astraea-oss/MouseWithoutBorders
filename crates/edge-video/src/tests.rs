@@ -351,3 +351,53 @@ fn keys_stay_out_of_debug_output() {
     assert_eq!(format!("{keys:?}"), "Keys { .. }");
     let _ = &Link::new().keys;
 }
+
+/// The receiver only sends a new frame while fewer than three are waiting
+/// for the phone to show them, so the stream must recover on its own timers
+/// with nothing new arriving. A gap makes the phone ask for a keyframe,
+/// which also clears the window (as `RemoteVideo` and `run_video` do).
+#[test]
+fn recovers_from_loss_while_the_window_is_full() {
+    let mut link = Link::new();
+    link.drop_down = Box::new(|seen| seen.roll < 0.05);
+    link.up_loss = 0.05;
+    let mut next = 1_u64;
+    let mut in_flight: VecDeque<u64> = VecDeque::new();
+    let mut shown = 0_u64;
+    let mut seen_delivered = 0;
+    let mut want_keyframe = true;
+    let mut last_progress = link.now;
+    let mut longest = Duration::ZERO;
+    let mut keyframes = 0;
+    let mut tick = 0_u64;
+    while link.elapsed() < Duration::from_secs(30) {
+        if tick.is_multiple_of(16) && in_flight.len() < 3 {
+            let keyframe = std::mem::take(&mut want_keyframe);
+            keyframes += u32::from(keyframe);
+            let len = if keyframe { 250_000 } else { 4_000 };
+            link.sender.send_frame(next, keyframe, payload(next, len)).unwrap();
+            in_flight.push_back(next);
+            next += 1;
+        }
+        tick += 1;
+        link.step();
+        for frame in &link.delivered[seen_delivered..] {
+            if frame.id != shown + 1 && !frame.keyframe {
+                // A gap: the decoder resets and asks for a keyframe.
+                in_flight.clear();
+                want_keyframe = true;
+            } else {
+                in_flight.retain(|id| *id > frame.id);
+                last_progress = link.now;
+            }
+            shown = frame.id;
+        }
+        seen_delivered = link.delivered.len();
+        longest = longest.max(link.now - last_progress);
+    }
+    assert!(
+        longest < Duration::from_secs(1),
+        "stalled for {longest:?} (shown {shown} of {next}, {keyframes} keyframes)"
+    );
+    assert!(keyframes < 60, "{keyframes} keyframes in 30 s");
+}

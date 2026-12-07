@@ -171,14 +171,17 @@ impl Mode {
 }
 
 /// The cap as NVENC needs it: `max-bitrate` alone isn't held, but with an
-/// average a little under it and a VBV buffer of 100 ms it is.
-fn rate_values(max_kbps: u32) -> (u32, u32, u32) {
-    (max_kbps, max_kbps / 5 * 4, max_kbps / 10)
+/// average a little under it and a VBV buffer (100 ms of the mode's cap) it
+/// is. Only the two bitrates change at runtime: a new VBV size rebuilds the
+/// NVENC session, and every rebuild starts with a keyframe.
+fn average_kbps(max_kbps: u32) -> u32 {
+    max_kbps / 5 * 4
 }
 
 fn rate_settings(max_kbps: u32) -> String {
-    let (max, average, vbv) = rate_values(max_kbps);
-    format!("max-bitrate={max} bitrate={average} vbv-buffer-size={vbv}")
+    let average = average_kbps(max_kbps);
+    let vbv = max_kbps / 10;
+    format!("max-bitrate={max_kbps} bitrate={average} vbv-buffer-size={vbv}")
 }
 
 /// One NVENC session for a fixed size, pixel format and mode. Any change, or a
@@ -260,10 +263,8 @@ impl Encoder {
             return;
         }
         if let Some(encoder) = self.pipeline.by_name("enc") {
-            let (max, average, vbv) = rate_values(want);
-            encoder.set_property("max-bitrate", max);
-            encoder.set_property("bitrate", average);
-            encoder.set_property("vbv-buffer-size", vbv);
+            encoder.set_property("max-bitrate", want);
+            encoder.set_property("bitrate", average_kbps(want));
             tracing::debug!(kbps = want, "remote video bitrate cap");
         }
         self.max_kbps = want;

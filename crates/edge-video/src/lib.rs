@@ -275,8 +275,10 @@ pub struct RateControl {
     last_change: Option<Instant>,
 }
 
-/// Loss above this is congestion (Wi-Fi drops a little regardless).
-const LOSS_LIMIT: f64 = 0.05;
+/// Loss above this is congestion. Below it, resends already make loss cheap
+/// and a lower bitrate wouldn't reduce it (Wi-Fi drops some regardless); a
+/// filling queue shows up first as delay anyway.
+const LOSS_LIMIT: f64 = 0.10;
 /// Round trip above the path's minimum by more than this is a queue building.
 const QUEUE_LIMIT: Duration = Duration::from_millis(40);
 const DECREASE: f64 = 0.8;
@@ -378,8 +380,10 @@ const SENT_TIMES: usize = 8192;
 const PROBE_EVERY: Duration = Duration::from_millis(100);
 const MAX_TAIL_PROBES: u32 = 6;
 const MIN_PROBE_TIMEOUT: Duration = Duration::from_millis(25);
-/// Loss is measured over at least this long.
+/// Loss is measured over at least this long, and this many datagrams: a
+/// small frame is three, so a short window reads as 0% or 10%.
 const LOSS_WINDOW: Duration = Duration::from_millis(100);
+const LOSS_SAMPLE: u64 = 200;
 /// The smallest round trip is remembered this long.
 const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
 /// Allowed burst above the pacing rate.
@@ -574,7 +578,7 @@ impl Sender {
             self.loss_mark = Some((now, report.received, originals));
             return;
         };
-        if now.duration_since(since) < LOSS_WINDOW || originals <= sent {
+        if now.duration_since(since) < LOSS_WINDOW || originals < sent + LOSS_SAMPLE {
             return;
         }
         let expected = (originals - sent) as f64;
