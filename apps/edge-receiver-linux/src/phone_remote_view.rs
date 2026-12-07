@@ -30,6 +30,8 @@ enum CommandMessage {
     Keyframe,
     /// Video: Media mode (true) or Text mode.
     Mode(bool),
+    /// Video: send frames to the phone over UDP with these keys.
+    Udp(std::net::SocketAddr, edge_video::Keys),
 }
 
 /// What one capture may produce. Without chunks: the original single-message
@@ -77,6 +79,8 @@ impl CaptureLimits {
 pub(crate) struct RemoteView {
     pub view_id: u64,
     pub control: bool,
+    /// Frames are an HEVC stream rather than JPEGs.
+    pub video: bool,
     commands: mpsc::Sender<CommandMessage>,
     events: mpsc::Receiver<PhoneEvent>,
     task: crate::AbortOnDropTask,
@@ -113,6 +117,7 @@ impl RemoteView {
         Self {
             view_id,
             control,
+            video,
             commands,
             events,
             task: crate::AbortOnDropTask(task),
@@ -131,6 +136,11 @@ impl RemoteView {
     /// Video: switch between Media mode (true) and Text mode.
     pub fn set_mode(&self, media: bool) {
         let _ = self.commands.try_send(CommandMessage::Mode(media));
+    }
+
+    /// Video: frames may go to `phone` over UDP, encrypted with `keys`.
+    pub fn udp(&self, phone: std::net::SocketAddr, keys: edge_video::Keys) {
+        let _ = self.commands.try_send(CommandMessage::Udp(phone, keys));
     }
 
     /// The phone's frame changed size, e.g. on rotation.
@@ -265,7 +275,7 @@ async fn run<F, Fut>(
                 Some(CommandMessage::Size(width, height)) => {
                     limits = CaptureLimits::new(chunked, Some((width, height)));
                 }
-                Some(CommandMessage::Keyframe | CommandMessage::Mode(_)) => {}
+                Some(CommandMessage::Keyframe | CommandMessage::Mode(_) | CommandMessage::Udp(..)) => {}
                 Some(CommandMessage::Ack(id)) => {
                     if let Some((pending, sent)) = waiting && pending == id {
                         stats.acked += 1;
@@ -372,9 +382,58 @@ async fn run_video(
     let mut previous: Option<FocusedWindow> = None;
     let mut stable_since = Instant::now();
     let mut last_error = None;
+    // The view's UDP stream, once the phone has offered one.
+    let mut udp: Option<crate::phone_remote_udp::Stream> = None;
+    let mut datagram = vec![0_u8; 2048];
+    let restart = |cap: Option<Option<u32>>| {
+        let mut control = source_control.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(cap) = cap {
+            control.max_kbps = cap;
+        } else {
+            control.restart = true;
+        }
+    };
     loop {
+        let wake = udp.as_ref().and_then(crate::phone_remote_udp::Stream::wake);
         tokio::select! {
+            // Every report must end this select, even one that changes
+            // nothing: a `Some(cap) =` pattern would only disable the branch,
+            // leaving the resends it asked for (and later reports) waiting
+            // for some other branch, past the phone's frame deadline.
+            cap = async {
+                match udp.as_mut() {
+                    Some(stream) => stream.receive(&mut datagram).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(stream) = udp.as_mut() {
+                    stream.flush().await;
+                }
+                // Rate control moved the encoder's bitrate cap.
+                if let Some(cap) = cap {
+                    restart(Some(cap));
+                }
+            }
+            _ = async {
+                match wake {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(stream) = udp.as_mut() {
+                    stream.flush().await;
+                }
+            }
             command = commands.recv() => match command {
+                Some(CommandMessage::Udp(phone, keys)) => {
+                    match crate::phone_remote_udp::Stream::open(phone, &keys, mode).await {
+                        Ok(stream) => {
+                            tracing::info!(view_id, %phone, "remote video: trying UDP");
+                            udp = Some(stream);
+                        }
+                        Err(error) => tracing::warn!(view_id, "remote video stays on TCP: {error:#}"),
+                    }
+                }
                 Some(CommandMessage::Ack(id)) => {
                     while let Some(&(pending, sent)) = in_flight.front() {
                         if pending > id { break; }
@@ -390,9 +449,17 @@ async fn run_video(
                     };
                     if events.send(PhoneEvent::RemoteViewInputResult { view_id, error: result.err().map(|e| e.to_string()) }).await.is_err() { break; }
                 }
-                Some(CommandMessage::Keyframe) => source_control.lock().unwrap_or_else(|p| p.into_inner()).restart = true,
+                Some(CommandMessage::Keyframe) => {
+                    // A lost frame on UDP also ends here: nothing before the
+                    // next keyframe will be acked, so stop waiting for it.
+                    in_flight.clear();
+                    restart(None);
+                }
                 Some(CommandMessage::Mode(media)) => {
                     mode = if media { Mode::Media } else { Mode::Text };
+                    if let Some(stream) = udp.as_mut() {
+                        stream.set_mode(mode);
+                    }
                     let mut control = source_control.lock().unwrap_or_else(|p| p.into_inner());
                     control.mode = mode;
                     control.restart = true;
@@ -420,16 +487,34 @@ async fn run_video(
                     stats.bytes += frame.jpeg.len();
                     stats.capture += capture;
                     stats.encode += encode;
-                    let (frame, chunks) = split_frame(frame, chunked);
                     // At 60 fps, taps on the displayed frame refer a few frames back.
                     history.push_back(SentFrame { id: next_id, window, crop, interactive, sent: Instant::now() });
                     while history.len() > 128 { history.pop_front(); }
                     if last_error.take().is_some() && events.send(PhoneEvent::RemoteViewStatus { view_id, active: true, control, error: None }).await.is_err() { break; }
-                    let mut closed = false;
-                    for chunk in chunks {
-                        if events.send(chunk).await.is_err() { closed = true; break; }
+                    // Frames move to UDP at a keyframe, once the phone has answered.
+                    if let Some(stream) = udp.as_mut() && !stream.live && stream.confirmed() && keyframe {
+                        stream.live = true;
+                        tracing::info!(view_id, "remote video over UDP");
                     }
-                    if closed || events.send(PhoneEvent::RemoteVideoFrame { frame, keyframe, codec }).await.is_err() { break; }
+                    if let Some(stream) = udp.as_mut().filter(|s| s.live) {
+                        let event = edge_protocol::Frame::Phone(PhoneEvent::RemoteVideoFrame { frame, keyframe, codec });
+                        let sent = edge_protocol::encode_frame(&event)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|bytes| stream.send_frame(next_id, keyframe, bytes));
+                        if let Err(error) = sent {
+                            tracing::warn!(view_id, "remote video frame not sent: {error:#}");
+                            restart(None);
+                            continue;
+                        }
+                        stream.flush().await;
+                    } else {
+                        let (frame, chunks) = split_frame(frame, chunked);
+                        let mut closed = false;
+                        for chunk in chunks {
+                            if events.send(chunk).await.is_err() { closed = true; break; }
+                        }
+                        if closed || events.send(PhoneEvent::RemoteVideoFrame { frame, keyframe, codec }).await.is_err() { break; }
+                    }
                     in_flight.push_back((next_id, Instant::now()));
                 }
                 Err(error) => {
@@ -442,6 +527,25 @@ async fn run_video(
                 }
             },
             _ = watchdog.tick() => {
+                if let Some(stream) = udp.as_mut() {
+                    use crate::phone_remote_udp::Health;
+                    match stream.health() {
+                        // The switch waits for a keyframe.
+                        Health::Working if !stream.live => restart(None),
+                        Health::Working => stream.report(view_id),
+                        Health::Waiting => {}
+                        Health::Failed(why) => {
+                            let live = stream.live;
+                            udp = None;
+                            tracing::warn!(view_id, "remote video back on TCP: {why}");
+                            if live {
+                                in_flight.clear();
+                                restart(Some(None));
+                                restart(None);
+                            }
+                        }
+                    }
+                }
                 if in_flight.front().is_some_and(|(_, sent)| sent.elapsed() > Duration::from_secs(4)) {
                     let _ = events.send(PhoneEvent::RemoteViewStatus { view_id, active: false, control: false, error: Some("Phone stopped displaying frames; open live view again".into()) }).await;
                     break;

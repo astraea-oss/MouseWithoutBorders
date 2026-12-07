@@ -128,6 +128,25 @@ impl Mode {
         }
     }
 
+    /// The encoder's own bitrate cap in kbit/s; 0 is none.
+    pub fn max_kbps(self) -> u32 {
+        match self {
+            Self::Text => 0,
+            Self::Media => 20_000,
+        }
+    }
+
+    /// The frame rate NVENC is told. Its rate control budgets per frame from
+    /// this, and with none (`0/1`) it doesn't hold any bitrate at all: Text
+    /// is quality-driven on purpose, Media's cap needs a rate. Frames still
+    /// arrive only on damage, so the real rate is at most this.
+    fn framerate(self) -> &'static str {
+        match self {
+            Self::Text => "0/1",
+            Self::Media => "60/1",
+        }
+    }
+
     /// `step` coarsens the quality to keep frames under the phone's limit.
     /// `const-quality` alone doesn't reach a new encoder's first keyframe,
     /// whose quantizer NVENC picks itself (2.1 MB for a 3440x1440 game), so
@@ -137,18 +156,32 @@ impl Mode {
         let step = step.min(MAX_QUALITY_STEP);
         let (base, settings) = match self {
             Self::Text => (20, "preset=p4 tune=low-latency rc-mode=vbr"),
-            Self::Media => (
-                26,
-                "preset=p1 tune=ultra-low-latency rc-mode=vbr max-bitrate=20000",
-            ),
+            Self::Media => (26, "preset=p1 tune=ultra-low-latency rc-mode=vbr"),
         };
         let quality = base + step * QUALITY_STEP;
+        let rate = rate_settings(self.max_kbps());
         if step == 0 {
-            format!("{settings} const-quality={quality} qp-min-i={quality}")
+            format!("{settings} {rate} const-quality={quality} qp-min-i={quality}")
         } else {
-            format!("{settings} const-quality={quality} qp-min-i={quality} qp-min-p={quality}")
+            format!(
+                "{settings} {rate} const-quality={quality} qp-min-i={quality} qp-min-p={quality}"
+            )
         }
     }
+}
+
+/// The cap as NVENC needs it: `max-bitrate` alone isn't held, but with an
+/// average a little under it and a VBV buffer (100 ms of the mode's cap) it
+/// is. Only the two bitrates change at runtime: a new VBV size rebuilds the
+/// NVENC session, and every rebuild starts with a keyframe.
+fn average_kbps(max_kbps: u32) -> u32 {
+    max_kbps / 5 * 4
+}
+
+fn rate_settings(max_kbps: u32) -> String {
+    let average = average_kbps(max_kbps);
+    let vbv = max_kbps / 10;
+    format!("max-bitrate={max_kbps} bitrate={average} vbv-buffer-size={vbv}")
 }
 
 /// One NVENC session for a fixed size, pixel format and mode. Any change, or a
@@ -160,6 +193,8 @@ pub(crate) struct Encoder {
     sink: gst_app::AppSink,
     key: (u32, u32, &'static str, Mode),
     frames: u64,
+    /// The bitrate cap in force, kbit/s (0: none).
+    max_kbps: u32,
 }
 
 impl Encoder {
@@ -181,13 +216,14 @@ impl Encoder {
         );
         let description = format!(
             "appsrc name=src is-live=true format=time do-timestamp=false \
-               caps=video/x-raw,format={format},width={width},height={height},framerate=0/1 \
-             ! nvh265enc {settings} zerolatency=true bframes=0 gop-size=-1 \
+               caps=video/x-raw,format={format},width={width},height={height},framerate={framerate} \
+             ! nvh265enc name=enc {settings} zerolatency=true bframes=0 gop-size=-1 \
                repeat-sequence-header=true \
              ! h265parse config-interval=-1 \
              ! video/x-h265,stream-format=byte-stream,alignment=au \
              ! appsink name=sink sync=false max-buffers=2",
             settings = mode.encoder_settings(step),
+            framerate = mode.framerate(),
         );
         let pipeline = gst::parse::launch(&description)
             .context("Could not build the video encoder")?
@@ -210,7 +246,28 @@ impl Encoder {
             sink,
             key: (width, height, format, mode),
             frames: 0,
+            max_kbps: mode.max_kbps(),
         })
+    }
+
+    /// Caps the bitrate at `kbps` (the mode's own cap if that's lower, or
+    /// with `None`), on the running encoder. Text is quality-driven and has
+    /// no frame rate for a cap to work with, so it keeps none.
+    pub fn set_max_kbps(&mut self, kbps: Option<u32>) {
+        let own = self.key.3.max_kbps();
+        if own == 0 {
+            return;
+        }
+        let want = kbps.map_or(own, |kbps| kbps.min(own));
+        if want == self.max_kbps {
+            return;
+        }
+        if let Some(encoder) = self.pipeline.by_name("enc") {
+            encoder.set_property("max-bitrate", want);
+            encoder.set_property("bitrate", average_kbps(want));
+            tracing::debug!(kbps = want, "remote video bitrate cap");
+        }
+        self.max_kbps = want;
     }
 
     /// Encodes one tightly packed 4-byte-per-pixel frame. Blocking; returns the
@@ -270,6 +327,8 @@ pub(crate) struct SourceControl {
     pub mode: Mode,
     /// Start the next frame with a new encoder (a keyframe).
     pub restart: bool,
+    /// The UDP stream's bitrate target, kbit/s, when it has one.
+    pub max_kbps: Option<u32>,
 }
 
 /// One encoded frame and what it shows.
@@ -316,9 +375,13 @@ pub(crate) async fn source(
     let mut quality_step = 0_u8;
     loop {
         let started = Instant::now();
-        let (mode, restart) = {
+        let (mode, restart, max_kbps) = {
             let mut control = control.lock().unwrap_or_else(|p| p.into_inner());
-            (control.mode, std::mem::take(&mut control.restart))
+            (
+                control.mode,
+                std::mem::take(&mut control.restart),
+                control.max_kbps,
+            )
         };
         // The lock check is a separate request, so it runs every KEEPALIVE;
         // the window is sampled for every frame.
@@ -405,6 +468,7 @@ pub(crate) async fn source(
                     job_encoder = None;
                     job_encoder = Some(Encoder::new(width, height, format, mode, step)?);
                 }
+                job_encoder.as_mut().unwrap().set_max_kbps(max_kbps);
                 let (data, keyframe, codec) = loop {
                     // A new encoder's frame is a keyframe; keep the pixels so an
                     // oversized one can be redone at once on a coarser encoder.
@@ -522,6 +586,19 @@ mod tests {
     }
 
     #[test]
+    fn media_gives_nvenc_what_it_needs_to_hold_the_cap() {
+        // Without a frame rate and a VBV buffer NVENC ignores max-bitrate.
+        assert_eq!(Mode::Media.framerate(), "60/1");
+        let settings = Mode::Media.encoder_settings(0);
+        assert!(
+            settings.contains("max-bitrate=20000 bitrate=16000 vbv-buffer-size=2000"),
+            "{settings}"
+        );
+        assert_eq!(Mode::Text.framerate(), "0/1");
+        assert!(Mode::Text.encoder_settings(0).contains("max-bitrate=0 "));
+    }
+
+    #[test]
     fn modes_trade_sharpness_for_frame_rate() {
         assert_eq!(Mode::default(), Mode::Text);
         assert!(Mode::Media.interval() < Mode::Text.interval());
@@ -536,7 +613,7 @@ mod tests {
         for mode in [Mode::Text, Mode::Media] {
             let control = Arc::new(Mutex::new(SourceControl {
                 mode,
-                restart: false,
+                ..SourceControl::default()
             }));
             let (tx, mut rx) = mpsc::channel(1);
             let task = tokio::spawn(source(control, tx));

@@ -38,9 +38,9 @@ use edge_protocol::{
     MediaCommandKind, MediaSubscription, NOTIFICATIONS_EXTENSION, PHONE_AUDIO_INVITE_EXTENSION,
     PHONE_GRANTS_EXTENSION, PHONE_WINDOW_FOCUS_EXTENSION, PHONE_WINDOW_GESTURES_EXTENSION,
     PHONE_WINDOW_NAVIGATION_EXTENSION, PHONE_WINDOW_TYPING_EXTENSION, PHONE_WINDOW_VIDEO_EXTENSION,
-    PHONE_WINDOW_VIDEO_MODES_EXTENSION, PHONE_WINDOW_VIEW_CHUNKS_EXTENSION,
-    PHONE_WINDOW_VIEW_EXTENSION, PROTOCOL_VERSION, PhoneEvent, RemoteAction, RemoteError,
-    WindowFocusState,
+    PHONE_WINDOW_VIDEO_MODES_EXTENSION, PHONE_WINDOW_VIDEO_UDP_EXTENSION,
+    PHONE_WINDOW_VIEW_CHUNKS_EXTENSION, PHONE_WINDOW_VIEW_EXTENSION, PROTOCOL_VERSION, PhoneEvent,
+    RemoteAction, RemoteError, WindowFocusState,
 };
 use edge_protocol::{outbox::Outbox, scheduler::BulkClass};
 use edge_runtime::{SecureFrameReader, SecureFrameSession};
@@ -88,6 +88,28 @@ impl PhoneTimings {
         ping_interval: Duration::from_secs(30),
         dead_after: Duration::from_secs(95),
     };
+
+    /// The defaults, unless `EDGE_KVM_PHONE_PING_MS` asks for frequent pings
+    /// (each round trip is then logged), for measuring how long control
+    /// traffic waits behind bulk data.
+    pub fn from_env() -> Self {
+        match measured_ping_interval() {
+            Some(ping_interval) => Self {
+                ping_interval,
+                ..Self::DEFAULT
+            },
+            None => Self::DEFAULT,
+        }
+    }
+}
+
+fn measured_ping_interval() -> Option<Duration> {
+    std::env::var("EDGE_KVM_PHONE_PING_MS")
+        .ok()?
+        .parse::<u64>()
+        .ok()
+        .filter(|ms| *ms >= 50)
+        .map(Duration::from_millis)
 }
 
 pub(crate) fn is_phone_hello(hello: &Hello) -> bool {
@@ -156,6 +178,7 @@ enum PhoneFrame {
     RemoteSize(u16, u16),
     RemoteKeyframe(u64),
     RemoteMode(u64, bool),
+    RemoteUdpOffer(u64, u16),
     PairRequest(String),
     Unpair,
     MediaSubscribe(MediaSubscription),
@@ -212,6 +235,12 @@ fn classify_phone_frame(frame: &Frame) -> PhoneFrame {
         }
         Frame::Phone(PhoneEvent::RemoteVideoMode { view_id, media }) => {
             PhoneFrame::RemoteMode(*view_id, *media)
+        }
+        Frame::Phone(PhoneEvent::RemoteVideoUdpOffer { view_id, udp_port }) => {
+            PhoneFrame::RemoteUdpOffer(*view_id, *udp_port)
+        }
+        Frame::Phone(PhoneEvent::RemoteVideoUdpStart { .. }) => {
+            PhoneFrame::NotAllowed("RemoteVideoUdpStart")
         }
         Frame::Phone(PhoneEvent::GrantsChanged { .. }) => PhoneFrame::NotAllowed("GrantsChanged"),
         Frame::Phone(PhoneEvent::MediaSubscribe { mode }) => PhoneFrame::MediaSubscribe(*mode),
@@ -301,6 +330,9 @@ impl LocalHello {
         if crate::phone_remote_video::available() {
             extensions.push(PHONE_WINDOW_VIDEO_EXTENSION.to_string());
             extensions.push(PHONE_WINDOW_VIDEO_MODES_EXTENSION.to_string());
+            if crate::phone_remote_udp::enabled() {
+                extensions.push(PHONE_WINDOW_VIDEO_UDP_EXTENSION.to_string());
+            }
         }
         if notifications {
             extensions.push(NOTIFICATIONS_EXTENSION.to_string());
@@ -521,6 +553,8 @@ struct SessionContext {
     accepts_remote_video: bool,
     /// The phone can switch video views between Text and Media mode.
     accepts_video_modes: bool,
+    /// Video views may move to their own UDP stream.
+    accepts_video_udp: bool,
     /// The phone takes `GrantsChanged` rather than reconnecting.
     accepts_grants: bool,
     /// The receiver's grant generation when this session was admitted.
@@ -640,7 +674,7 @@ impl PhoneSessions {
             desktop: None,
             notification_hub: None,
             mirrors: HashMap::new(),
-            timings: PhoneTimings::DEFAULT,
+            timings: PhoneTimings::from_env(),
             sessions: HashMap::new(),
             pairing: None,
             paired_watcher: None,
@@ -810,6 +844,9 @@ impl PhoneSessions {
                 && crate::phone_remote_video::available(),
             accepts_video_modes: advertises(PHONE_WINDOW_VIDEO_MODES_EXTENSION)
                 && crate::phone_remote_video::available(),
+            accepts_video_udp: advertises(PHONE_WINDOW_VIDEO_UDP_EXTENSION)
+                && crate::phone_remote_video::available()
+                && crate::phone_remote_udp::enabled(),
             accepts_grants: advertises(PHONE_GRANTS_EXTENSION),
             grant_generation: self.grant_generation,
             media: self
@@ -1991,6 +2028,13 @@ async fn run_phone_session(
                             && sent_sequence == sequence
                         {
                             ping_sent = None;
+                            if measured_ping_interval().is_some() {
+                                tracing::info!(
+                                    phone = %context.name,
+                                    rtt_ms = format!("{:.1}", sent.elapsed().as_secs_f64() * 1000.0),
+                                    "phone round trip"
+                                );
+                            }
                             if let Some(tray) = &context.tray {
                                 tray.phone_round_trip(context.fingerprint.clone(), sent.elapsed())
                                     .await;
@@ -2101,6 +2145,20 @@ async fn run_phone_session(
                     PhoneFrame::RemoteMode(view_id, media) => {
                         anyhow::ensure!(context.accepts_video_modes, "video modes were not negotiated");
                         if let Some(view) = &remote && view.view_id == view_id { view.set_mode(media); }
+                    }
+                    PhoneFrame::RemoteUdpOffer(view_id, udp_port) => {
+                        anyhow::ensure!(context.accepts_video_udp, "remote video over UDP was not negotiated");
+                        // Only for the current video view; a stale offer is dropped.
+                        if let Some(view) = &remote && view.view_id == view_id && view.video {
+                            let keys = edge_video::Keys::generate();
+                            send(&mut writer, &Frame::Phone(PhoneEvent::RemoteVideoUdpStart {
+                                view_id,
+                                session_id: keys.session_id,
+                                session_salt: keys.salt,
+                                session_key: keys.key,
+                            })).await?;
+                            view.udp(SocketAddr::new(context.ip, udp_port), keys);
+                        }
                     }
                     PhoneFrame::RemoteAck(view_id, frame_id) => {
                         anyhow::ensure!(context.accepts_remote_view, "remote view was not negotiated");
@@ -2374,6 +2432,7 @@ pub(crate) async fn assert_history_failure_keeps_phone_connected(
             accepts_remote_chunks: false,
             accepts_remote_video: false,
             accepts_video_modes: false,
+            accepts_video_udp: false,
             accepts_grants: false,
             grant_generation: 0,
             media: None,
@@ -2627,6 +2686,7 @@ mod tests {
                 accepts_remote_chunks: false,
                 accepts_remote_video: false,
                 accepts_video_modes: false,
+                accepts_video_udp: false,
                 accepts_grants: false,
                 grant_generation: 0,
                 media: None,
