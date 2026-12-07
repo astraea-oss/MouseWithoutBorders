@@ -254,10 +254,11 @@ fn paces_a_large_frame() {
         .send_frame(1, true, payload(1, 1_000_000))
         .unwrap();
     link.run_for(Duration::from_millis(10));
-    // 80 Mbit/s (four times the bitrate) for 10 ms plus the burst
+    // 160 Mbit/s (eight times the bitrate) for 10 ms plus the burst
     // allowance, not the whole frame at once.
     let sent = link.sender.stats().bytes;
-    assert!(sent < 140_000, "{sent} bytes in 10 ms");
+    assert!(sent < 260_000, "{sent} bytes in 10 ms");
+    assert!(sent > 150_000, "{sent} bytes in 10 ms");
     link.run_for(Duration::from_millis(200));
     assert_eq!(link.ids(), vec![1]);
 }

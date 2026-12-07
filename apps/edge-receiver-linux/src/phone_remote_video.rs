@@ -136,6 +136,17 @@ impl Mode {
         }
     }
 
+    /// The frame rate NVENC is told. Its rate control budgets per frame from
+    /// this, and with none (`0/1`) it doesn't hold any bitrate at all: Text
+    /// is quality-driven on purpose, Media's cap needs a rate. Frames still
+    /// arrive only on damage, so the real rate is at most this.
+    fn framerate(self) -> &'static str {
+        match self {
+            Self::Text => "0/1",
+            Self::Media => "60/1",
+        }
+    }
+
     /// `step` coarsens the quality to keep frames under the phone's limit.
     /// `const-quality` alone doesn't reach a new encoder's first keyframe,
     /// whose quantizer NVENC picks itself (2.1 MB for a 3440x1440 game), so
@@ -148,15 +159,26 @@ impl Mode {
             Self::Media => (26, "preset=p1 tune=ultra-low-latency rc-mode=vbr"),
         };
         let quality = base + step * QUALITY_STEP;
-        let max = self.max_kbps();
+        let rate = rate_settings(self.max_kbps());
         if step == 0 {
-            format!("{settings} max-bitrate={max} const-quality={quality} qp-min-i={quality}")
+            format!("{settings} {rate} const-quality={quality} qp-min-i={quality}")
         } else {
             format!(
-                "{settings} max-bitrate={max} const-quality={quality} qp-min-i={quality} qp-min-p={quality}"
+                "{settings} {rate} const-quality={quality} qp-min-i={quality} qp-min-p={quality}"
             )
         }
     }
+}
+
+/// The cap as NVENC needs it: `max-bitrate` alone isn't held, but with an
+/// average a little under it and a VBV buffer of 100 ms it is.
+fn rate_values(max_kbps: u32) -> (u32, u32, u32) {
+    (max_kbps, max_kbps / 5 * 4, max_kbps / 10)
+}
+
+fn rate_settings(max_kbps: u32) -> String {
+    let (max, average, vbv) = rate_values(max_kbps);
+    format!("max-bitrate={max} bitrate={average} vbv-buffer-size={vbv}")
 }
 
 /// One NVENC session for a fixed size, pixel format and mode. Any change, or a
@@ -191,13 +213,14 @@ impl Encoder {
         );
         let description = format!(
             "appsrc name=src is-live=true format=time do-timestamp=false \
-               caps=video/x-raw,format={format},width={width},height={height},framerate=0/1 \
+               caps=video/x-raw,format={format},width={width},height={height},framerate={framerate} \
              ! nvh265enc name=enc {settings} zerolatency=true bframes=0 gop-size=-1 \
                repeat-sequence-header=true \
              ! h265parse config-interval=-1 \
              ! video/x-h265,stream-format=byte-stream,alignment=au \
              ! appsink name=sink sync=false max-buffers=2",
             settings = mode.encoder_settings(step),
+            framerate = mode.framerate(),
         );
         let pipeline = gst::parse::launch(&description)
             .context("Could not build the video encoder")?
@@ -225,19 +248,22 @@ impl Encoder {
     }
 
     /// Caps the bitrate at `kbps` (the mode's own cap if that's lower, or
-    /// with `None`), on the running encoder.
+    /// with `None`), on the running encoder. Text is quality-driven and has
+    /// no frame rate for a cap to work with, so it keeps none.
     pub fn set_max_kbps(&mut self, kbps: Option<u32>) {
         let own = self.key.3.max_kbps();
-        let want = match (kbps, own) {
-            (None, own) => own,
-            (Some(kbps), 0) => kbps,
-            (Some(kbps), own) => kbps.min(own),
-        };
+        if own == 0 {
+            return;
+        }
+        let want = kbps.map_or(own, |kbps| kbps.min(own));
         if want == self.max_kbps {
             return;
         }
         if let Some(encoder) = self.pipeline.by_name("enc") {
-            encoder.set_property("max-bitrate", want);
+            let (max, average, vbv) = rate_values(want);
+            encoder.set_property("max-bitrate", max);
+            encoder.set_property("bitrate", average);
+            encoder.set_property("vbv-buffer-size", vbv);
             tracing::debug!(kbps = want, "remote video bitrate cap");
         }
         self.max_kbps = want;
@@ -556,6 +582,19 @@ mod tests {
             assert_eq!(quality(MAX_QUALITY_STEP + 3), quality(MAX_QUALITY_STEP));
             assert!(quality(MAX_QUALITY_STEP) <= 51);
         }
+    }
+
+    #[test]
+    fn media_gives_nvenc_what_it_needs_to_hold_the_cap() {
+        // Without a frame rate and a VBV buffer NVENC ignores max-bitrate.
+        assert_eq!(Mode::Media.framerate(), "60/1");
+        let settings = Mode::Media.encoder_settings(0);
+        assert!(
+            settings.contains("max-bitrate=20000 bitrate=16000 vbv-buffer-size=2000"),
+            "{settings}"
+        );
+        assert_eq!(Mode::Text.framerate(), "0/1");
+        assert!(Mode::Text.encoder_settings(0).contains("max-bitrate=0 "));
     }
 
     #[test]

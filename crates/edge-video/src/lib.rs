@@ -461,9 +461,12 @@ impl Sender {
     }
 
     /// Pacing follows the bitrate with plenty of headroom, so a keyframe
-    /// leaves quickly without bursting into the access point's queue.
+    /// leaves quickly without bursting into the access point's queue. The
+    /// headroom is wide because the encoder only roughly keeps to its target
+    /// (and not at all in a quality-driven mode): pacing must never be what
+    /// limits the frame rate on a link that can carry more.
     fn repace(&mut self) {
-        let kbps = (f64::from(self.rate.target_kbps()) * 4.0).clamp(60_000.0, 200_000.0);
+        let kbps = (f64::from(self.rate.target_kbps()) * 8.0).clamp(100_000.0, 300_000.0);
         self.rate_bytes = kbps * 1000.0 / 8.0;
     }
 
