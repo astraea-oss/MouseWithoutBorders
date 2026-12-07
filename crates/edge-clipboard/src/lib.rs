@@ -427,6 +427,16 @@ impl IncomingClipboardTransfer {
         }
     }
 
+    /// Whether `transfer_id` is older than the transfer in progress. Senders
+    /// number transfers upward, and a replaced transfer's last chunk can
+    /// still be on the wire behind the cancel and the new start: it's
+    /// dropped without disturbing the new transfer.
+    fn superseded(&self, transfer_id: u64) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| transfer_id < active.transfer_id)
+    }
+
     fn start(
         &mut self,
         transfer_id: u64,
@@ -459,6 +469,9 @@ impl IncomingClipboardTransfer {
         offset: u32,
         bytes: &[u8],
     ) -> Result<Option<ClipboardItem>> {
+        if self.superseded(transfer_id) {
+            return Ok(None);
+        }
         let state = self
             .active
             .as_mut()
@@ -490,6 +503,9 @@ impl IncomingClipboardTransfer {
         text: bool,
         limits: TransferLimits,
     ) -> Result<Option<ClipboardItem>> {
+        if self.superseded(transfer_id) {
+            return Ok(None);
+        }
         let state = self.active.take().ok_or(ClipboardError::InvalidTransfer)?;
         if state.transfer_id != transfer_id
             || matches!(state.kind, IncomingKind::Text) != text
@@ -886,6 +902,42 @@ mod tests {
             ),
             Err(ClipboardError::InvalidTransfer)
         ));
+    }
+
+    #[test]
+    fn a_replaced_transfers_leftover_frames_leave_the_new_one_intact() {
+        let first = sample_image();
+        let second = CanonicalImage::from_rgba(1, 1, vec![9, 8, 7, 255], 1024).unwrap();
+        let mut old = OutgoingClipboardTransfer::image(4, 1, first);
+        let mut new = OutgoingClipboardTransfer::image(5, 2, second.clone());
+        let mut incoming = IncomingClipboardTransfer::default();
+        // The old transfer starts; its first chunk is already queued when
+        // it's replaced, so it arrives after the cancel and the new start.
+        incoming
+            .handle(old.next_event().unwrap(), limits(1024))
+            .unwrap();
+        let leftover = old.next_event().unwrap();
+        incoming
+            .handle(
+                old.cancel_event(ClipboardCancelReason::Replaced),
+                limits(1024),
+            )
+            .unwrap();
+        incoming
+            .handle(new.next_event().unwrap(), limits(1024))
+            .unwrap();
+        assert!(incoming.handle(leftover, limits(1024)).unwrap().is_none());
+        assert!(
+            incoming
+                .handle(ClipboardEvent::ImageEnd { transfer_id: 4 }, limits(1024))
+                .unwrap()
+                .is_none()
+        );
+        let mut completed = None;
+        while let Some(event) = new.next_event() {
+            completed = incoming.handle(event, limits(1024)).unwrap().or(completed);
+        }
+        assert_eq!(completed.unwrap(), ClipboardItem::Image(second));
     }
 
     #[test]
