@@ -115,6 +115,13 @@ pub enum Request {
     StopPhoneView {
         fingerprint: String,
     },
+    /// Allow or stop what a connected phone may use (live and saved).
+    /// Turning one off stops it on the phone before the reply.
+    SetPhoneGrant {
+        fingerprint: String,
+        grant: PhoneGrant,
+        enabled: bool,
+    },
     /// Reply [`Reply::Transfers`]: recent file transfers with phones.
     Transfers,
     /// Queue files the user picked for a phone (by fingerprint). It starts
@@ -134,6 +141,17 @@ pub enum Request {
     },
     /// Stop the backend.
     Quit,
+}
+
+/// What a phone can be allowed to use, beyond the basics every paired phone
+/// gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneGrant {
+    /// Control this computer's media players.
+    Media,
+    /// Send and receive files.
+    Files,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,6 +447,9 @@ pub struct PhoneState {
     /// May send and receive files.
     #[serde(default)]
     pub files: bool,
+    /// May control this computer's media players.
+    #[serde(default)]
+    pub media: bool,
 }
 
 /// What this backend can do, so a UI shows unavailable controls as such

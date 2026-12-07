@@ -16,6 +16,7 @@ import type {
   SettingsDraft,
   SettingsView,
   Snapshot,
+  PhoneGrant,
   TransferAction,
   UiError,
   UiState
@@ -97,6 +98,9 @@ export const actions = {
   openPhonePairing: () => invoke<void>('open_phone_pairing'),
   sendClipboardToPhone: (fingerprint: string) => invoke<string>('send_clipboard_to_phone', { fingerprint }),
   stopPhoneView: (fingerprint: string) => invoke<void>('stop_phone_view', { fingerprint }),
+  /** Live and saved; turning one off stops it on the phone first. */
+  setPhoneGrant: (fingerprint: string, grant: PhoneGrant, enabled: boolean) =>
+    invoke<void>('set_phone_grant', { fingerprint, grant, enabled }),
   /** Opens the desktop's file chooser; null if it was cancelled. */
   sendFilesToPhone: (fingerprint: string, name: string) =>
     invoke<string | null>('send_files_to_phone', { fingerprint, name }),

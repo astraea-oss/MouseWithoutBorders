@@ -69,6 +69,7 @@ fn main() {
             commands::open_phone_pairing,
             commands::send_clipboard_to_phone,
             commands::stop_phone_view,
+            commands::set_phone_grant,
             commands::send_files_to_phone,
             commands::choose_download_folder,
             commands::transfer_action,

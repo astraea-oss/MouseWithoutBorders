@@ -42,6 +42,8 @@ html, body { height: 100%; overflow: hidden; }
 .r > span:first-child { color: var(--grey); font-size: 13px; }
 .r .ctl { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .r .hint { color: var(--grey); font-size: 12px; min-width: 0; }
+/* A phone's own settings, under its row. */
+.r .sub { padding-left: 18px; }
 .r .err { color: var(--red); font-size: 12px; flex-basis: 100%; }
 .dev { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
 .dev .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

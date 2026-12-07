@@ -5,7 +5,7 @@
   import { note, run, short, tail } from '../../lib/feedback.svelte';
   import Overlays from '../../lib/Overlays.svelte';
   import { settings } from '../../lib/settings.svelte';
-  import type { GameCompatibility, PeerPosition } from '../../lib/types';
+  import type { GameCompatibility, PeerPosition, PhoneGrant, PhoneState } from '../../lib/types';
 
   settings.start();
 
@@ -41,6 +41,21 @@
   async function removePhone(name: string) {
     confirmRemove = null;
     await run(() => actions.unpairPhone(name), `Removed ${name}`);
+  }
+
+  // Grants apply at once (no Save). The switch shows the backend's state, so
+  // it moves when the phone's session reports the change.
+  const grants: { grant: PhoneGrant; label: string; on: string; off: string }[] = [
+    { grant: 'media', label: 'Media controls', on: 'plays, pauses and skips what plays here', off: 'can’t see or control media here' },
+    { grant: 'files', label: 'File transfer', on: 'sends and receives files', off: 'no files either way' }
+  ];
+  let changing = $state<string | null>(null);
+
+  async function setGrant(phone: PhoneState, grant: PhoneGrant, enabled: boolean) {
+    changing = `${phone.fingerprint}:${grant}`;
+    const what = grant === 'media' ? 'Media controls' : 'File transfer';
+    await run(() => actions.setPhoneGrant(phone.fingerprint, grant, enabled), `${what} ${enabled ? 'on' : 'off'} for ${phone.name}`);
+    changing = null;
   }
 
   // ---- Files ----------------------------------------------------------------
@@ -198,6 +213,24 @@
                   {/if}
                 </span>
               </div>
+              {#if phone.connected && phone.fingerprint}
+                {#each grants as g (g.grant)}
+                  <div class="r">
+                    <span class="sub">{g.label}</span>
+                    <span class="ctl">
+                      <Switch
+                        label="{g.label} for {phone.name}"
+                        checked={phone[g.grant]}
+                        disabled={!online || changing !== null}
+                        onchange={(value) => setGrant(phone, g.grant, value)}
+                      />
+                      <span class="hint">{phone[g.grant] ? g.on : g.off}</span>
+                    </span>
+                  </div>
+                {/each}
+              {:else}
+                <div class="r one"><span class="hint sub">Connect it to change what it may use</span></div>
+              {/if}
             {:else}
               <div class="r one"><span class="hint">{online ? 'None paired yet' : 'Start the backend to see phones'}</span></div>
             {/each}
@@ -256,7 +289,7 @@
                 </span>
               </div>
               {#if (snap?.phones ?? []).some((phone) => !phone.files && phone.connected)}
-                <div class="r one"><span class="hint">A phone needs permission first: tick File transfer under it in the tray menu.</span></div>
+                <div class="r one"><span class="hint">A phone needs permission first: turn on File transfer under it in Phones.</span></div>
               {/if}
             </Card>
           {/if}

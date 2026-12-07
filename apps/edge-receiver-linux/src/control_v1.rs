@@ -21,7 +21,8 @@ use edge_control::{
     protocol::{
         Capabilities, ClientMessage, ControlError, Controller, ErrorKind, Event, FileTransfer,
         Hello, LinkState, Outcome, PROTOCOL_VERSION, PhonePairingOffer, PhonePairingUpdate,
-        PhoneState, Reply, Request, ServerMessage, SettingsView, Snapshot, TransferAction,
+        PhoneGrant, PhoneState, Reply, Request, ServerMessage, SettingsView, Snapshot,
+        TransferAction,
     },
 };
 use tokio::{
@@ -44,6 +45,9 @@ const REQUEST_QUEUE: usize = 16;
 const PHONE_LIST_TIMEOUT: Duration = Duration::from_millis(500);
 /// Sending reads the clipboard, which can take a moment for an image.
 const PHONE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Revoking waits for the phone to stop the feature, and then for its
+/// session to end if it doesn't (5 s each).
+const PHONE_GRANT_TIMEOUT: Duration = Duration::from_secs(12);
 /// How often a subscribed client's transfer list is checked for changes.
 const TRANSFERS_POLL: Duration = Duration::from_millis(400);
 
@@ -262,6 +266,13 @@ fn file_transfer(view: TransferView, folder: Option<&Path>) -> FileTransfer {
 
 fn error(kind: ErrorKind, message: impl Into<String>) -> Outcome {
     Outcome::Error(ControlError::new(kind, message))
+}
+
+fn grant_name(grant: PhoneGrant) -> &'static str {
+    match grant {
+        PhoneGrant::Media => edge_crypto::GRANT_MEDIA,
+        PhoneGrant::Files => edge_crypto::GRANT_FILES,
+    }
 }
 
 fn done() -> (Outcome, After) {
@@ -512,6 +523,56 @@ impl Connection {
                     .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
                 done()
             }
+            Request::SetPhoneGrant {
+                fingerprint,
+                grant,
+                enabled,
+            } => {
+                let (reply, result) = oneshot::channel();
+                self.context
+                    .requests
+                    .send(PhoneRequest::SetGrant {
+                        target: fingerprint.clone(),
+                        expected: Some(fingerprint),
+                        grant: grant_name(grant).to_string(),
+                        enabled,
+                        reply,
+                    })
+                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                use crate::phone::GrantOutcome;
+                match time::timeout(PHONE_GRANT_TIMEOUT, result).await {
+                    Ok(Ok(GrantOutcome::Ok { warning })) => {
+                        if let Some(warning) = warning {
+                            tracing::warn!(%warning, "phone grant changed");
+                        }
+                        done()
+                    }
+                    Ok(Ok(GrantOutcome::RevokedNotSaved(why))) => {
+                        return Err(error(
+                            ErrorKind::Failed,
+                            format!("Off for now, but the saved setting couldn't be updated: {why}"),
+                        ));
+                    }
+                    Ok(Ok(GrantOutcome::NotFound)) => {
+                        return Err(error(ErrorKind::Failed, "That phone is no longer paired"));
+                    }
+                    Ok(Ok(GrantOutcome::PinChanged)) => {
+                        return Err(error(
+                            ErrorKind::Failed,
+                            "That phone was paired again with another key; try again",
+                        ));
+                    }
+                    Ok(Ok(GrantOutcome::Error(text))) => {
+                        return Err(error(ErrorKind::Failed, text));
+                    }
+                    Ok(Err(_)) => {
+                        return Err(error(ErrorKind::Unavailable, "phone sessions aren't running"));
+                    }
+                    Err(_) => {
+                        return Err(error(ErrorKind::Failed, "the change didn't finish in time"));
+                    }
+                }
+            }
             Request::Transfers => {
                 let transfers = self.transfers().await;
                 (Outcome::Ok(Reply::Transfers { transfers }), After::Nothing)
@@ -673,6 +734,7 @@ impl Connection {
                         viewing: false,
                         controlling: false,
                         files: false,
+                        media: false,
                     });
                 }
             }
@@ -906,6 +968,56 @@ mod tests {
         assert_eq!(seen.recv().await.unwrap(), "auto false");
         let saved = AppConfig::load(&context.config_path).await.unwrap();
         assert!(!saved.files.auto_accept_phones, "the setting is saved too");
+    }
+
+    #[tokio::test]
+    async fn grant_changes_reach_the_phone_sessions_and_report_failures() {
+        use crate::phone::GrantOutcome;
+        let dir = tempfile::tempdir().unwrap();
+        let (context, mut requests) = context(dir.path());
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut answers = [GrantOutcome::Ok { warning: None }, GrantOutcome::PinChanged].into_iter();
+            while let Some(request) = requests.recv().await {
+                if let PhoneRequest::SetGrant {
+                    target,
+                    expected,
+                    grant,
+                    enabled,
+                    reply,
+                } = request
+                {
+                    let _ = seen_tx.send((target, expected, grant, enabled));
+                    let _ = reply.send(answers.next().unwrap());
+                }
+            }
+        });
+        let (_hello, client, _events) = connect(context.clone()).await;
+
+        client
+            .request(Request::SetPhoneGrant {
+                fingerprint: "aa:bb".into(),
+                grant: PhoneGrant::Media,
+                enabled: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.recv().await.unwrap(),
+            ("aa:bb".into(), Some("aa:bb".into()), "media".into(), true),
+            "the fingerprint is both the target and the pin it must still be"
+        );
+
+        let error = client
+            .request(Request::SetPhoneGrant {
+                fingerprint: "aa:bb".into(),
+                grant: PhoneGrant::Files,
+                enabled: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("paired again"), "{error}");
+        assert_eq!(seen.recv().await.unwrap().2, "files");
     }
 
     #[tokio::test]

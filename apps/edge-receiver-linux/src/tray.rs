@@ -898,7 +898,8 @@ impl ReceiverTray {
                     accepts_audio: phone.accepts_audio_invite,
                     viewing: phone.view.is_some(),
                     controlling: phone.view == Some(true),
-                    files: phone.grants.iter().any(|grant| grant == "files"),
+                    files: phone.grants.iter().any(|grant| grant == edge_crypto::GRANT_FILES),
+                    media: phone.grants.iter().any(|grant| grant == edge_crypto::GRANT_MEDIA),
                 })
                 .collect(),
             last_error: self.last_error.clone(),
@@ -1383,8 +1384,8 @@ fn tagged_png(png: &[u8], label: &str) -> Vec<u8> {
     tagged
 }
 
-/// The grants a phone's tray submenu can switch, until the hyprKvm UI has
-/// its own permission controls.
+/// The grants a phone's tray submenu can switch (hyprKvm's Settings has
+/// them too).
 const GRANT_CHECKBOXES: [(&str, &str); 2] = [
     (edge_crypto::GRANT_MEDIA, "Media controls"),
     (edge_crypto::GRANT_FILES, "File transfer"),

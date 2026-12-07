@@ -33,7 +33,12 @@ export interface PhoneState {
   controlling: boolean;
   /** May send and receive files. */
   files: boolean;
+  /** May control this computer's media players. */
+  media: boolean;
 }
+
+/** What a phone can be allowed to use. */
+export type PhoneGrant = 'media' | 'files';
 
 export type TransferAction = 'accept' | 'decline' | 'cancel';
 
