@@ -92,6 +92,8 @@ pub(crate) fn subscribe_frame(on: bool) -> Frame {
 /// One player, as its D-Bus interfaces see it.
 struct PlayerData {
     identity: String,
+    /// The app, as the phone names it.
+    app: String,
     state: Option<MediaPlayerState>,
     /// When `state` arrived; its position is as of then.
     received: Instant,
@@ -564,6 +566,41 @@ impl PhonePlayers {
         }
     }
 
+    /// What's playing, for hyprKvm: the player that's playing (the latest
+    /// to report, if several are), or else the one that reported last.
+    pub fn now_playing(&self) -> Option<edge_control::protocol::PhoneNowPlaying> {
+        let mut best: Option<(bool, Instant, u64, &Shared)> = None;
+        for (&id, published) in &self.players {
+            let data = lock(&published.data);
+            let Some(state) = &data.state else { continue };
+            let key = (state.status == MediaPlaybackStatus::Playing, data.received);
+            if best.as_ref().is_none_or(|(playing, at, ..)| key > (*playing, *at)) {
+                best = Some((key.0, key.1, id, &published.data));
+            }
+        }
+        let (_, _, player_id, data) = best?;
+        let data = lock(data);
+        let state = data.state.as_ref()?;
+        Some(edge_control::protocol::PhoneNowPlaying {
+            player_id,
+            app: data.app.clone(),
+            title: state.title.clone(),
+            artist: state.artists.join(", "),
+            playing: state.status == MediaPlaybackStatus::Playing,
+            can_play: state.capabilities.play,
+            can_pause: state.capabilities.pause,
+            can_next: state.capabilities.next,
+            can_previous: state.capabilities.previous,
+        })
+    }
+
+    /// A control from hyprKvm, sent like one from a desktop client.
+    pub fn command(&self, player_id: u64, command: MediaCommandKind) {
+        if self.players.contains_key(&player_id) {
+            let _ = self.commands_tx.send((player_id, command));
+        }
+    }
+
     /// The next control from a desktop client, as a frame for the phone.
     pub async fn next_command(&mut self) -> Frame {
         let (player_id, command) = self
@@ -641,6 +678,7 @@ impl PhonePlayers {
         edge_media::truncate_utf8(&mut app, edge_media::MAX_APP_NAME_BYTES);
         let data = Arc::new(Mutex::new(PlayerData {
             identity: format!("{app} on {}", self.phone),
+            app: app.clone(),
             state: None,
             received: Instant::now(),
             art_url: None,
@@ -1041,6 +1079,62 @@ mod tests {
             },
         );
         Some((bus, art, players))
+    }
+
+    #[tokio::test]
+    async fn now_playing_prefers_the_player_that_plays_and_takes_commands() {
+        let Some((_bus, _art, mut players)) = setup() else {
+            return;
+        };
+        assert_eq!(players.now_playing(), None, "nothing before any state");
+        players
+            .apply(players_event(&[(1, "Spotify"), (2, "YouTube")]))
+            .await;
+        players
+            .apply(PhoneEvent::MediaState {
+                epoch: 7,
+                state: state(1, 10, MediaPlaybackStatus::Playing),
+            })
+            .await;
+        players
+            .apply(PhoneEvent::MediaState {
+                epoch: 7,
+                state: state(2, 20, MediaPlaybackStatus::Paused),
+            })
+            .await;
+        let now = players.now_playing().unwrap();
+        assert_eq!(
+            (now.player_id, now.app.as_str(), now.title.as_str(), now.playing),
+            (1, "Spotify", "Song 10", true),
+            "a playing player beats one that reported later"
+        );
+        assert_eq!(now.artist, "Band");
+
+        players
+            .apply(PhoneEvent::MediaState {
+                epoch: 7,
+                state: state(1, 10, MediaPlaybackStatus::Paused),
+            })
+            .await;
+        assert_eq!(
+            players.now_playing().unwrap().player_id,
+            1,
+            "with nothing playing, the latest to report"
+        );
+
+        players.command(1, MediaCommandKind::Play);
+        players.command(9, MediaCommandKind::Play);
+        let Frame::Phone(PhoneEvent::MediaCommand {
+            player_id, command, ..
+        }) = players.next_command().await
+        else {
+            panic!("expected a media command");
+        };
+        assert_eq!((player_id, command), (1, MediaCommandKind::Play));
+        assert!(
+            players.commands.try_recv().is_err(),
+            "an unknown player's command is dropped"
+        );
     }
 
     #[tokio::test]
