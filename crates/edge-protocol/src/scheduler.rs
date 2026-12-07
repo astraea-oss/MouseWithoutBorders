@@ -139,7 +139,19 @@ impl FrameScheduler {
     /// The next frame to write. `clipboard_due` is
     /// [`ImageTransferSchedule::image_chunk_is_due`].
     pub fn next(&mut self, clipboard_due: bool) -> Option<Queued> {
-        if clipboard_due && let Some(chunk) = self.bulk[C.slot()].take() {
+        // A transfer's start (and any cancel before it) goes as control, its
+        // chunks as bulk. A chunk that overtook its start would be rejected
+        // and the whole transfer with it, so clipboard chunks wait while a
+        // clipboard control frame is queued.
+        let clipboard_held = self
+            .control
+            .iter()
+            .any(|queued| matches!(queued.frame, Frame::Clipboard(_)));
+        let ready = |class: BulkClass| !(class == C && clipboard_held);
+        if clipboard_due
+            && !clipboard_held
+            && let Some(chunk) = self.bulk[C.slot()].take()
+        {
             // Counts as clipboard's next turn: skip past its next slot.
             let next_c = (0..CYCLE.len())
                 .map(|step| (self.cycle + step) % CYCLE.len())
@@ -149,7 +161,9 @@ impl FrameScheduler {
             self.streak = 0;
             return Some(chunk);
         }
-        let bulk_waiting = self.bulk.iter().any(Option::is_some);
+        let bulk_waiting = [V, C, A, F]
+            .into_iter()
+            .any(|class| ready(class) && self.bulk[class.slot()].is_some());
         let control_waiting = !self.control.is_empty() || !self.latest.is_empty();
         if control_waiting && !(bulk_waiting && self.streak >= CONTROL_BEFORE_BULK) {
             self.streak = if bulk_waiting { self.streak + 1 } else { 0 };
@@ -160,6 +174,9 @@ impl FrameScheduler {
         }
         for step in 0..CYCLE.len() {
             let index = (self.cycle + step) % CYCLE.len();
+            if !ready(CYCLE[index]) {
+                continue;
+            }
             if let Some(chunk) = self.bulk[CYCLE[index].slot()].take() {
                 self.cycle = (index + 1) % CYCLE.len();
                 self.streak = 0;
@@ -340,6 +357,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn image_start() -> Frame {
+        Frame::Clipboard(ClipboardEvent::ImageStart {
+            transfer_id: 1,
+            sequence: 1,
+            width: 1,
+            height: 1,
+            total_bytes: 1,
+            content_sha256: [0; 32],
+        })
+    }
+
+    #[test]
+    fn a_due_chunk_never_overtakes_its_transfer_start() {
+        // After an idle spell the starvation budget is long spent, so the
+        // first chunk of a new image is due the moment it's offered.
+        let mut clipboard = ImageTransferSchedule::default();
+        for _ in 0..MAX_HIGH_PRIORITY_FRAMES_BEFORE_IMAGE_CHUNK {
+            clipboard.record_high_priority_frame();
+        }
+        assert!(clipboard.image_chunk_is_due());
+        let mut scheduler = FrameScheduler::default();
+        scheduler.push_control(control(1), None).unwrap();
+        scheduler.push_control(image_start(), None).unwrap();
+        scheduler.push_bulk(C, chunk(C), None);
+        let order: Vec<Frame> =
+            std::iter::from_fn(|| scheduler.next(clipboard.image_chunk_is_due()))
+                .map(|queued| queued.frame)
+                .collect();
+        assert_eq!(order, [control(1), image_start(), chunk(C)]);
+    }
+
+    #[test]
+    fn a_bulk_turn_never_sends_a_chunk_before_its_transfer_start() {
+        // Enough control ahead of the start that bulk would get a turn first.
+        let mut scheduler = FrameScheduler::default();
+        for n in 0..u64::from(CONTROL_BEFORE_BULK) + 4 {
+            scheduler.push_control(control(n), None).unwrap();
+        }
+        scheduler.push_control(image_start(), None).unwrap();
+        scheduler.push_bulk(C, chunk(C), None);
+        scheduler.push_bulk(F, chunk(F), None);
+        let order: Vec<Frame> = std::iter::from_fn(|| scheduler.next(false))
+            .map(|queued| queued.frame)
+            .collect();
+        let start = order
+            .iter()
+            .position(|frame| *frame == image_start())
+            .unwrap();
+        let first_chunk = order.iter().position(|frame| *frame == chunk(C)).unwrap();
+        assert!(start < first_chunk, "{order:?}");
+        // Other bulk classes still get their turn while clipboard waits.
+        let files = order.iter().position(|frame| *frame == chunk(F)).unwrap();
+        assert!(files < start, "{order:?}");
     }
 
     #[test]
