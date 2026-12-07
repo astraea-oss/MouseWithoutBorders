@@ -115,6 +115,13 @@ pub enum Request {
     StopPhoneView {
         fingerprint: String,
     },
+    /// Play, pause or skip one of a connected phone's own media players
+    /// (`PhoneState::now_playing`).
+    PhoneMediaCommand {
+        fingerprint: String,
+        player_id: u64,
+        action: PhoneMediaAction,
+    },
     /// Allow or stop what a connected phone may use (live and saved).
     /// Turning one off stops it on the phone before the reply.
     SetPhoneGrant {
@@ -141,6 +148,34 @@ pub enum Request {
     },
     /// Stop the backend.
     Quit,
+}
+
+/// A control for a phone's media player. Play and Pause are separate, so a
+/// late state can't turn a press into the opposite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneMediaAction {
+    Play,
+    Pause,
+    Next,
+    Previous,
+}
+
+/// What's playing on a phone, from its most relevant player: the one
+/// playing, or else the one that changed last.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneNowPlaying {
+    pub player_id: u64,
+    /// The app playing it, as the phone names it.
+    pub app: String,
+    pub title: String,
+    /// Artists, joined.
+    pub artist: String,
+    pub playing: bool,
+    pub can_play: bool,
+    pub can_pause: bool,
+    pub can_next: bool,
+    pub can_previous: bool,
 }
 
 /// What a phone can be allowed to use, beyond the basics every paired phone
@@ -450,6 +485,9 @@ pub struct PhoneState {
     /// May control this computer's media players.
     #[serde(default)]
     pub media: bool,
+    /// What's playing on the phone, while media is allowed.
+    #[serde(default)]
+    pub now_playing: Option<PhoneNowPlaying>,
 }
 
 /// What this backend can do, so a UI shows unavailable controls as such

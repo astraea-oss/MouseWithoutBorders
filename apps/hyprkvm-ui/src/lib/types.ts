@@ -35,7 +35,24 @@ export interface PhoneState {
   files: boolean;
   /** May control this computer's media players. */
   media: boolean;
+  /** What's playing on the phone, while media is allowed. */
+  now_playing: PhoneNowPlaying | null;
 }
+
+/** What's playing on a phone: the player that's playing, or the last to change. */
+export interface PhoneNowPlaying {
+  player_id: number;
+  app: string;
+  title: string;
+  artist: string;
+  playing: boolean;
+  can_play: boolean;
+  can_pause: boolean;
+  can_next: boolean;
+  can_previous: boolean;
+}
+
+export type PhoneMediaAction = 'play' | 'pause' | 'next' | 'previous';
 
 /** What a phone can be allowed to use. */
 export type PhoneGrant = 'media' | 'files';

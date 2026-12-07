@@ -472,6 +472,12 @@ pub(crate) enum PhoneRequest {
     },
     /// End a phone's Remote View of this computer.
     StopView { fingerprint: String },
+    /// Control one of a connected phone's own media players.
+    PlayerCommand {
+        fingerprint: String,
+        player_id: u64,
+        command: MediaCommandKind,
+    },
 }
 
 /// A device's grants, for `phone-grants` and `peer-grants`.
@@ -519,6 +525,7 @@ enum PhoneCommand {
     Files([u8; 16], FilesAction),
     SendClipboard(oneshot::Sender<Result<String, String>>),
     StopView,
+    Player(u64, MediaCommandKind),
 }
 
 pub(crate) struct PairingOffer {
@@ -1168,6 +1175,18 @@ impl PhoneSessions {
                     running.commands.send(PhoneCommand::StopView).ok();
                 }
             }
+            PhoneRequest::PlayerCommand {
+                fingerprint,
+                player_id,
+                command,
+            } => {
+                if let Some(running) = self.sessions.get(&fingerprint) {
+                    running
+                        .commands
+                        .send(PhoneCommand::Player(player_id, command))
+                        .ok();
+                }
+            }
         }
     }
 
@@ -1744,6 +1763,7 @@ async fn run_phone_session(
         }
     }
     let mut reported_view: Option<bool> = None;
+    let mut reported_playing: Option<edge_control::protocol::PhoneNowPlaying> = None;
     let dead = time::sleep(timings.dead_after);
     tokio::pin!(dead);
 
@@ -1761,6 +1781,14 @@ async fn run_phone_session(
             reported_view = view_now;
             if let Some(tray) = &context.tray {
                 tray.phone_view(context.fingerprint.clone(), view_now).await;
+            }
+        }
+        let playing_now = phone_players.as_ref().and_then(PhonePlayers::now_playing);
+        if playing_now != reported_playing {
+            reported_playing = playing_now.clone();
+            if let Some(tray) = &context.tray {
+                tray.phone_now_playing(context.fingerprint.clone(), playing_now)
+                    .await;
             }
         }
         tokio::select! {
@@ -1883,6 +1911,11 @@ async fn run_phone_session(
                         },
                     };
                     reply.send(result).ok();
+                }
+                PhoneCommand::Player(player_id, command) => {
+                    if let Some(players) = &phone_players {
+                        players.command(player_id, command);
+                    }
                 }
                 PhoneCommand::StopView => {
                     if let Some(view) = remote.take() {

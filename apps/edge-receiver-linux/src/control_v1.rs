@@ -21,7 +21,7 @@ use edge_control::{
     protocol::{
         Capabilities, ClientMessage, ControlError, Controller, ErrorKind, Event, FileTransfer,
         Hello, LinkState, Outcome, PROTOCOL_VERSION, PhonePairingOffer, PhonePairingUpdate,
-        PhoneGrant, PhoneState, Reply, Request, ServerMessage, SettingsView, Snapshot,
+        PhoneGrant, PhoneMediaAction, PhoneState, Reply, Request, ServerMessage, SettingsView, Snapshot,
         TransferAction,
     },
 };
@@ -523,6 +523,28 @@ impl Connection {
                     .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
                 done()
             }
+            Request::PhoneMediaCommand {
+                fingerprint,
+                player_id,
+                action,
+            } => {
+                use edge_protocol::MediaCommandKind;
+                let command = match action {
+                    PhoneMediaAction::Play => MediaCommandKind::Play,
+                    PhoneMediaAction::Pause => MediaCommandKind::Pause,
+                    PhoneMediaAction::Next => MediaCommandKind::Next,
+                    PhoneMediaAction::Previous => MediaCommandKind::Previous,
+                };
+                self.context
+                    .requests
+                    .send(PhoneRequest::PlayerCommand {
+                        fingerprint,
+                        player_id,
+                        command,
+                    })
+                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                done()
+            }
             Request::SetPhoneGrant {
                 fingerprint,
                 grant,
@@ -735,6 +757,7 @@ impl Connection {
                         controlling: false,
                         files: false,
                         media: false,
+                        now_playing: None,
                     });
                 }
             }

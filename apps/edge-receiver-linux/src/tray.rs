@@ -75,6 +75,8 @@ struct TrayPhone {
     grants: Vec<String>,
     /// Remote View of this computer: `Some(true)` with touch control.
     view: Option<bool>,
+    /// What's playing on the phone, while media is granted.
+    now_playing: Option<edge_control::protocol::PhoneNowPlaying>,
 }
 
 /// What the tray shows, published on every change for the settings window,
@@ -388,6 +390,7 @@ impl ReceiverTrayHandle {
                 accepts_audio_invite,
                 grants,
                 view: None,
+                now_playing: None,
             });
             tray.phones.sort_by(|a, b| a.name.cmp(&b.name));
         })
@@ -427,6 +430,19 @@ impl ReceiverTrayHandle {
         self.update(move |tray| {
             if let Some(phone) = tray.phone_mut(&fingerprint) {
                 phone.view = view;
+            }
+        })
+        .await;
+    }
+
+    pub async fn phone_now_playing(
+        &self,
+        fingerprint: String,
+        now_playing: Option<edge_control::protocol::PhoneNowPlaying>,
+    ) {
+        self.update(move |tray| {
+            if let Some(phone) = tray.phone_mut(&fingerprint) {
+                phone.now_playing = now_playing;
             }
         })
         .await;
@@ -900,6 +916,7 @@ impl ReceiverTray {
                     controlling: phone.view == Some(true),
                     files: phone.grants.iter().any(|grant| grant == edge_crypto::GRANT_FILES),
                     media: phone.grants.iter().any(|grant| grant == edge_crypto::GRANT_MEDIA),
+                    now_playing: phone.now_playing.clone(),
                 })
                 .collect(),
             last_error: self.last_error.clone(),
@@ -1529,6 +1546,7 @@ mod tests {
             accepts_audio_invite,
             grants: Vec::new(),
             view: None,
+            now_playing: None,
         });
         received
     }

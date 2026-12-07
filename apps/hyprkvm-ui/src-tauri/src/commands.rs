@@ -10,8 +10,8 @@ use edge_common::AppConfig;
 use edge_control::{
     SettingsDraft,
     protocol::{
-        AudioTarget, Controller, ErrorKind, PhoneGrant, PhonePairingOffer, Reply, Request,
-        SettingsView, TransferAction,
+        AudioTarget, Controller, ErrorKind, PhoneGrant, PhoneMediaAction, PhonePairingOffer,
+        Reply, Request, SettingsView, TransferAction,
     },
 };
 use serde::Serialize;
@@ -271,6 +271,25 @@ pub async fn send_clipboard_to_phone(
 #[tauri::command]
 pub async fn stop_phone_view(backend: State<'_, Arc<Backend>>, fingerprint: String) -> Result<()> {
     done(&backend, Request::StopPhoneView { fingerprint }).await
+}
+
+/// Plays, pauses or skips one of a connected phone's media players.
+#[tauri::command]
+pub async fn phone_media_command(
+    backend: State<'_, Arc<Backend>>,
+    fingerprint: String,
+    player_id: u64,
+    action: PhoneMediaAction,
+) -> Result<()> {
+    done(
+        &backend,
+        Request::PhoneMediaCommand {
+            fingerprint,
+            player_id,
+            action,
+        },
+    )
+    .await
 }
 
 /// Allows or stops media control or file transfer for a connected phone.

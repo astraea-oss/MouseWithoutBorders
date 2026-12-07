@@ -17,6 +17,7 @@ import type {
   SettingsView,
   Snapshot,
   PhoneGrant,
+  PhoneMediaAction,
   TransferAction,
   UiError,
   UiState
@@ -98,6 +99,8 @@ export const actions = {
   openPhonePairing: () => invoke<void>('open_phone_pairing'),
   sendClipboardToPhone: (fingerprint: string) => invoke<string>('send_clipboard_to_phone', { fingerprint }),
   stopPhoneView: (fingerprint: string) => invoke<void>('stop_phone_view', { fingerprint }),
+  phoneMedia: (fingerprint: string, playerId: number, action: PhoneMediaAction) =>
+    invoke<void>('phone_media_command', { fingerprint, playerId, action }),
   /** Live and saved; turning one off stops it on the phone first. */
   setPhoneGrant: (fingerprint: string, grant: PhoneGrant, enabled: boolean) =>
     invoke<void>('set_phone_grant', { fingerprint, grant, enabled }),

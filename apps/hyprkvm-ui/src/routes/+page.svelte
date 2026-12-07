@@ -5,6 +5,7 @@
   import { note, run, short } from '../lib/feedback.svelte';
   import Overlays from '../lib/Overlays.svelte';
   import PhoneCard from '../lib/PhoneCard.svelte';
+  import PhoneMediaCard from '../lib/PhoneMediaCard.svelte';
   import { settings } from '../lib/settings.svelte';
   import { finished } from '../lib/files';
   import type { AudioTarget, ClipboardMode, FileTransfer, PhoneState } from '../lib/types';
@@ -298,6 +299,14 @@
                   if (t) run(() => actions.transferAction(t.id, 'cancel'));
                 }}
               />
+              {#if phone.connected}
+                <PhoneMediaCard
+                  {phone}
+                  disabled={!online}
+                  oncontrol={(playerId, action) => run(() => actions.phoneMedia(phone.fingerprint, playerId, action))}
+                  onallow={() => run(() => actions.setPhoneGrant(phone.fingerprint, 'media', true), `Media control on for ${phone.name}`)}
+                />
+              {/if}
             {:else}
               <PhoneCard disabled={!online} onclick={() => run(actions.openPhonePairing)} />
             {/each}
