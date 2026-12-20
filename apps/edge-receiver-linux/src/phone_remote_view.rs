@@ -110,7 +110,12 @@ impl RemoteView {
             chunked,
         };
         let task = if video {
-            tokio::spawn(run_video(worker, receiver, sender))
+            tokio::spawn(run_video(
+                worker,
+                receiver,
+                sender,
+                crate::phone_remote_video::source,
+            ))
         } else {
             tokio::spawn(run(worker, receiver, sender, capture))
         };
@@ -349,11 +354,20 @@ async fn run<F, Fut>(
 /// their acks so the round trip doesn't cap Media mode's frame rate.
 ///
 /// [`Mode::in_flight`]: crate::phone_remote_video::Mode::in_flight
-async fn run_video(
+async fn run_video<F, Fut>(
     worker: Worker,
     mut commands: mpsc::Receiver<CommandMessage>,
     events: mpsc::Sender<PhoneEvent>,
-) {
+    start_source: F,
+) where
+    F: FnOnce(
+            std::sync::Arc<std::sync::Mutex<crate::phone_remote_video::SourceControl>>,
+            mpsc::Sender<Result<crate::phone_remote_video::Encoded>>,
+        ) -> Fut
+        + Send
+        + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     use crate::phone_remote_video::{Mode, SourceControl};
     let Worker {
         view_id,
@@ -366,7 +380,7 @@ async fn run_video(
     } = worker;
     let source_control = std::sync::Arc::new(std::sync::Mutex::new(SourceControl::default()));
     let (frames_tx, mut frames) = mpsc::channel(1);
-    let _source = crate::AbortOnDropTask(tokio::spawn(crate::phone_remote_video::source(
+    let _source = crate::AbortOnDropTask(tokio::spawn(start_source(
         source_control.clone(),
         frames_tx,
     )));
@@ -1216,6 +1230,227 @@ mod tests {
                 },
             },
         }
+    }
+
+    fn encoded(data: Vec<u8>) -> crate::phone_remote_video::Encoded {
+        let window = fixture();
+        crate::phone_remote_video::Encoded {
+            crop: window.bounds.clone(),
+            window,
+            data,
+            keyframe: true,
+            codec: "hev1.1.6.L153.B0".into(),
+            width: 640,
+            height: 800,
+            capture: Duration::from_millis(3),
+            encode: Duration::from_millis(4),
+        }
+    }
+
+    fn video_worker(
+        control: bool,
+        chunked: bool,
+    ) -> (
+        mpsc::Sender<CommandMessage>,
+        mpsc::Receiver<PhoneEvent>,
+        mpsc::Sender<Result<crate::phone_remote_video::Encoded>>,
+        crate::AbortOnDropTask,
+    ) {
+        let (commands, input) = mpsc::channel(8);
+        let (output, events) = mpsc::channel(2);
+        let (source, mut scripted) = mpsc::channel(8);
+        let control_state =
+            control.then(|| tokio::sync::watch::channel(crate::tray::TrayStatus::default()).1);
+        let task = tokio::spawn(run_video(
+            Worker {
+                view_id: 8,
+                control,
+                clipboard: None,
+                _owner: None,
+                control_state,
+                limits: CaptureLimits::new(chunked, None),
+                chunked,
+            },
+            input,
+            output,
+            move |_, frames| async move {
+                while let Some(frame) = scripted.recv().await {
+                    if frames.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+            },
+        ));
+        (commands, events, source, crate::AbortOnDropTask(task))
+    }
+
+    #[tokio::test]
+    async fn video_frame_metadata_and_frame_scoped_input_history() {
+        let before_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let (commands, mut events, source, _task) = video_worker(true, false);
+        source.send(Ok(encoded(vec![0, 0, 1, 38]))).await.unwrap();
+        let frame = match events.recv().await {
+            Some(PhoneEvent::RemoteVideoFrame {
+                frame,
+                keyframe,
+                codec,
+            }) => {
+                assert!(keyframe);
+                assert_eq!(codec, "hev1.1.6.L153.B0");
+                frame
+            }
+            event => panic!("unexpected event {event:?}"),
+        };
+        let after_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert_eq!(frame.view_id, 8);
+        assert_eq!(frame.frame_id, 1);
+        assert!((before_ms..=after_ms).contains(&frame.captured_at_ms));
+        assert_eq!(frame.width, 640);
+        assert_eq!(frame.height, 800);
+        assert!(!frame.interactive);
+        assert_eq!(frame.jpeg, [0, 0, 1, 38]);
+
+        let action = RemoteAction::Key {
+            key: RemoteKey::Enter,
+        };
+        commands
+            .send(CommandMessage::Input(1, action.clone()))
+            .await
+            .unwrap();
+        match events.recv().await {
+            Some(PhoneEvent::RemoteViewInputResult {
+                view_id: 8,
+                error: Some(error),
+            }) => {
+                assert!(error.contains("settle"), "{error}");
+            }
+            event => panic!("unexpected event {event:?}"),
+        }
+        commands
+            .send(CommandMessage::Input(99, action))
+            .await
+            .unwrap();
+        match events.recv().await {
+            Some(PhoneEvent::RemoteViewInputResult {
+                view_id: 8,
+                error: Some(error),
+            }) => {
+                assert!(error.contains("no longer current"), "{error}");
+            }
+            event => panic!("unexpected event {event:?}"),
+        }
+    }
+
+    async fn next_video_frame(events: &mut mpsc::Receiver<PhoneEvent>) -> RemoteViewFrame {
+        match tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("timed out waiting for a video frame")
+        {
+            Some(PhoneEvent::RemoteVideoFrame { frame, .. }) => frame,
+            event => panic!("unexpected event {event:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_text_mode_waits_for_display_acknowledgement() {
+        let (commands, mut events, source, _task) = video_worker(false, false);
+        source.send(Ok(encoded(vec![1]))).await.unwrap();
+        source.send(Ok(encoded(vec![2]))).await.unwrap();
+        assert_eq!(next_video_frame(&mut events).await.frame_id, 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), events.recv())
+                .await
+                .is_err(),
+            "Text mode allowed a second frame before display acknowledgement"
+        );
+        commands.send(CommandMessage::Ack(1)).await.unwrap();
+        assert_eq!(next_video_frame(&mut events).await.frame_id, 2);
+    }
+
+    #[tokio::test]
+    async fn cumulative_display_acknowledgements_release_media_backpressure() {
+        let (commands, mut events, source, _task) = video_worker(false, false);
+        commands.send(CommandMessage::Mode(true)).await.unwrap();
+        for byte in 1..=6 {
+            source.send(Ok(encoded(vec![byte]))).await.unwrap();
+        }
+        for id in 1..=3 {
+            assert_eq!(next_video_frame(&mut events).await.frame_id, id);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), events.recv())
+                .await
+                .is_err(),
+            "Media mode allowed more than three frames in flight"
+        );
+
+        commands.send(CommandMessage::Ack(2)).await.unwrap();
+        for id in 4..=5 {
+            assert_eq!(next_video_frame(&mut events).await.frame_id, id);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), events.recv())
+                .await
+                .is_err(),
+            "Acknowledging frame 2 did not release frames 1 and 2"
+        );
+
+        commands.send(CommandMessage::Ack(3)).await.unwrap();
+        assert_eq!(next_video_frame(&mut events).await.frame_id, 6);
+    }
+
+    #[tokio::test]
+    async fn chunked_video_frames_emit_ordered_chunks_then_an_empty_terminal_frame() {
+        let (_commands, mut events, source, _task) = video_worker(false, true);
+        let payload: Vec<u8> = (0..REMOTE_VIEW_CHUNK_BYTES * 2 + 17)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        source.send(Ok(encoded(payload.clone()))).await.unwrap();
+
+        let mut joined = Vec::new();
+        let mut chunks = 0;
+        let frame = loop {
+            match tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .expect("timed out waiting for chunked video output")
+            {
+                Some(PhoneEvent::RemoteViewFrameChunk {
+                    view_id,
+                    frame_id,
+                    offset,
+                    total_bytes,
+                    bytes,
+                }) => {
+                    assert_eq!(view_id, 8);
+                    assert_eq!(frame_id, 1);
+                    assert_eq!(offset as usize, joined.len());
+                    assert_eq!(total_bytes as usize, payload.len());
+                    assert!(bytes.len() <= REMOTE_VIEW_CHUNK_BYTES);
+                    joined.extend(bytes);
+                    chunks += 1;
+                }
+                Some(PhoneEvent::RemoteVideoFrame {
+                    frame,
+                    keyframe,
+                    codec,
+                }) => {
+                    assert!(keyframe);
+                    assert_eq!(codec, "hev1.1.6.L153.B0");
+                    break frame;
+                }
+                event => panic!("unexpected event {event:?}"),
+            }
+        };
+        assert_eq!(chunks, 3);
+        assert_eq!(joined, payload);
+        assert_eq!(frame.frame_id, 1);
+        assert!(frame.jpeg.is_empty());
     }
 
     #[tokio::test]
