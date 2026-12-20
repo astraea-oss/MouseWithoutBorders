@@ -56,12 +56,26 @@ pub(crate) enum Health {
     Failed(&'static str),
 }
 
+#[async_trait::async_trait]
+pub(crate) trait VideoUdp: Send {
+    fn wake(&self) -> Option<Instant>;
+    fn confirmed(&self) -> bool;
+    fn live(&self) -> bool;
+    fn activate(&mut self);
+    fn set_mode(&mut self, mode: Mode);
+    fn send_frame(&mut self, frame_id: u64, keyframe: bool, payload: Vec<u8>) -> Result<()>;
+    async fn flush(&mut self);
+    async fn receive(&mut self, buffer: &mut [u8]) -> Option<Option<u32>>;
+    fn health(&self) -> Health;
+    fn report(&mut self, view_id: u64);
+}
+
 pub(crate) struct Stream {
     socket: UdpSocket,
     sender: Sender,
     opened: Instant,
     /// Frames go over this stream (from a keyframe on).
-    pub live: bool,
+    live: bool,
     /// The bitrate cap last handed to the encoder.
     applied_kbps: Option<u32>,
     loss: f64,
@@ -213,6 +227,49 @@ impl Stream {
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
         (self.rng >> 11) as f64 / (1_u64 << 53) as f64
+    }
+}
+
+#[async_trait::async_trait]
+impl VideoUdp for Stream {
+    fn wake(&self) -> Option<Instant> {
+        self.wake()
+    }
+
+    fn confirmed(&self) -> bool {
+        self.confirmed()
+    }
+
+    fn live(&self) -> bool {
+        self.live
+    }
+
+    fn activate(&mut self) {
+        self.live = true;
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        self.set_mode(mode);
+    }
+
+    fn send_frame(&mut self, frame_id: u64, keyframe: bool, payload: Vec<u8>) -> Result<()> {
+        self.send_frame(frame_id, keyframe, payload)
+    }
+
+    async fn flush(&mut self) {
+        self.flush().await;
+    }
+
+    async fn receive(&mut self, buffer: &mut [u8]) -> Option<Option<u32>> {
+        self.receive(buffer).await
+    }
+
+    fn health(&self) -> Health {
+        self.health()
+    }
+
+    fn report(&mut self, view_id: u64) {
+        self.report(view_id);
     }
 }
 

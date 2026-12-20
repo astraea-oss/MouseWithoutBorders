@@ -1145,6 +1145,7 @@ name = "edge-receiver-linux"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "crc32fast",
  "edge-audio",

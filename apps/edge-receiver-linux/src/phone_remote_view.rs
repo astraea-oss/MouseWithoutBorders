@@ -115,6 +115,9 @@ impl RemoteView {
                 receiver,
                 sender,
                 crate::phone_remote_video::source,
+                |phone, keys, mode| async move {
+                    crate::phone_remote_udp::Stream::open(phone, &keys, mode).await
+                },
             ))
         } else {
             tokio::spawn(run(worker, receiver, sender, capture))
@@ -354,11 +357,12 @@ async fn run<F, Fut>(
 /// their acks so the round trip doesn't cap Media mode's frame rate.
 ///
 /// [`Mode::in_flight`]: crate::phone_remote_video::Mode::in_flight
-async fn run_video<F, Fut>(
+async fn run_video<F, Fut, U, O, OFut>(
     worker: Worker,
     mut commands: mpsc::Receiver<CommandMessage>,
     events: mpsc::Sender<PhoneEvent>,
     start_source: F,
+    mut open_udp: O,
 ) where
     F: FnOnce(
             std::sync::Arc<std::sync::Mutex<crate::phone_remote_video::SourceControl>>,
@@ -367,6 +371,11 @@ async fn run_video<F, Fut>(
         + Send
         + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
+    U: crate::phone_remote_udp::VideoUdp + 'static,
+    O: FnMut(std::net::SocketAddr, edge_video::Keys, crate::phone_remote_video::Mode) -> OFut
+        + Send
+        + 'static,
+    OFut: std::future::Future<Output = Result<U>> + Send + 'static,
 {
     use crate::phone_remote_video::{Mode, SourceControl};
     let Worker {
@@ -397,7 +406,7 @@ async fn run_video<F, Fut>(
     let mut stable_since = Instant::now();
     let mut last_error = None;
     // The view's UDP stream, once the phone has offered one.
-    let mut udp: Option<crate::phone_remote_udp::Stream> = None;
+    let mut udp: Option<U> = None;
     let mut datagram = vec![0_u8; 2048];
     let restart = |cap: Option<Option<u32>>| {
         let mut control = source_control.lock().unwrap_or_else(|p| p.into_inner());
@@ -408,7 +417,9 @@ async fn run_video<F, Fut>(
         }
     };
     loop {
-        let wake = udp.as_ref().and_then(crate::phone_remote_udp::Stream::wake);
+        let wake = udp
+            .as_ref()
+            .and_then(crate::phone_remote_udp::VideoUdp::wake);
         tokio::select! {
             // Every report must end this select, even one that changes
             // nothing: a `Some(cap) =` pattern would only disable the branch,
@@ -440,7 +451,7 @@ async fn run_video<F, Fut>(
             }
             command = commands.recv() => match command {
                 Some(CommandMessage::Udp(phone, keys)) => {
-                    match crate::phone_remote_udp::Stream::open(phone, &keys, mode).await {
+                    match open_udp(phone, keys, mode).await {
                         Ok(stream) => {
                             tracing::info!(view_id, %phone, "remote video: trying UDP");
                             udp = Some(stream);
@@ -506,11 +517,11 @@ async fn run_video<F, Fut>(
                     while history.len() > 128 { history.pop_front(); }
                     if last_error.take().is_some() && events.send(PhoneEvent::RemoteViewStatus { view_id, active: true, control, error: None }).await.is_err() { break; }
                     // Frames move to UDP at a keyframe, once the phone has answered.
-                    if let Some(stream) = udp.as_mut() && !stream.live && stream.confirmed() && keyframe {
-                        stream.live = true;
+                    if let Some(stream) = udp.as_mut() && !stream.live() && stream.confirmed() && keyframe {
+                        stream.activate();
                         tracing::info!(view_id, "remote video over UDP");
                     }
-                    if let Some(stream) = udp.as_mut().filter(|s| s.live) {
+                    if let Some(stream) = udp.as_mut().filter(|s| s.live()) {
                         let event = edge_protocol::Frame::Phone(PhoneEvent::RemoteVideoFrame { frame, keyframe, codec });
                         let sent = edge_protocol::encode_frame(&event)
                             .map_err(anyhow::Error::from)
@@ -545,11 +556,11 @@ async fn run_video<F, Fut>(
                     use crate::phone_remote_udp::Health;
                     match stream.health() {
                         // The switch waits for a keyframe.
-                        Health::Working if !stream.live => restart(None),
+                        Health::Working if !stream.live() => restart(None),
                         Health::Working => stream.report(view_id),
                         Health::Waiting => {}
                         Health::Failed(why) => {
-                            let live = stream.live;
+                            let live = stream.live();
                             udp = None;
                             tracing::warn!(view_id, "remote video back on TCP: {why}");
                             if live {
@@ -1251,16 +1262,118 @@ mod tests {
         std::sync::Arc<std::sync::Mutex<crate::phone_remote_video::SourceControl>>,
     >;
 
-    fn video_worker(
-        control: bool,
-        chunked: bool,
-    ) -> (
+    type TestVideoWorker = (
         mpsc::Sender<CommandMessage>,
         mpsc::Receiver<PhoneEvent>,
         mpsc::Sender<Result<crate::phone_remote_video::Encoded>>,
         ObservedControl,
         crate::AbortOnDropTask,
-    ) {
+    );
+
+    type SharedUdp = std::sync::Arc<std::sync::Mutex<ScriptedUdpState>>;
+
+    struct ScriptedUdpState {
+        opens: usize,
+        confirmed: bool,
+        live: bool,
+        health: crate::phone_remote_udp::Health,
+        reports: VecDeque<Option<Option<u32>>>,
+        frames: Vec<(u64, bool, Vec<u8>)>,
+        modes: Vec<crate::phone_remote_video::Mode>,
+    }
+
+    impl Default for ScriptedUdpState {
+        fn default() -> Self {
+            Self {
+                opens: 0,
+                confirmed: false,
+                live: false,
+                health: crate::phone_remote_udp::Health::Waiting,
+                reports: VecDeque::new(),
+                frames: Vec::new(),
+                modes: Vec::new(),
+            }
+        }
+    }
+
+    struct ScriptedUdp {
+        state: SharedUdp,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::phone_remote_udp::VideoUdp for ScriptedUdp {
+        fn wake(&self) -> Option<Instant> {
+            None
+        }
+
+        fn confirmed(&self) -> bool {
+            self.state.lock().unwrap().confirmed
+        }
+
+        fn live(&self) -> bool {
+            self.state.lock().unwrap().live
+        }
+
+        fn activate(&mut self) {
+            self.state.lock().unwrap().live = true;
+        }
+
+        fn set_mode(&mut self, mode: crate::phone_remote_video::Mode) {
+            self.state.lock().unwrap().modes.push(mode);
+        }
+
+        fn send_frame(&mut self, frame_id: u64, keyframe: bool, payload: Vec<u8>) -> Result<()> {
+            self.state
+                .lock()
+                .unwrap()
+                .frames
+                .push((frame_id, keyframe, payload));
+            Ok(())
+        }
+
+        async fn flush(&mut self) {}
+
+        async fn receive(&mut self, _buffer: &mut [u8]) -> Option<Option<u32>> {
+            loop {
+                let notified = self.notify.notified();
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(report) = state.reports.pop_front() {
+                        state.confirmed = true;
+                        state.health = crate::phone_remote_udp::Health::Working;
+                        return report;
+                    }
+                }
+                notified.await;
+            }
+        }
+
+        fn health(&self) -> crate::phone_remote_udp::Health {
+            self.state.lock().unwrap().health
+        }
+
+        fn report(&mut self, _view_id: u64) {}
+    }
+
+    fn video_worker(control: bool, chunked: bool) -> TestVideoWorker {
+        video_worker_with_udp(control, chunked, |phone, keys, mode| async move {
+            crate::phone_remote_udp::Stream::open(phone, &keys, mode).await
+        })
+    }
+
+    fn video_worker_with_udp<U, O, OFut>(
+        control: bool,
+        chunked: bool,
+        open_udp: O,
+    ) -> TestVideoWorker
+    where
+        U: crate::phone_remote_udp::VideoUdp + 'static,
+        O: FnMut(std::net::SocketAddr, edge_video::Keys, crate::phone_remote_video::Mode) -> OFut
+            + Send
+            + 'static,
+        OFut: std::future::Future<Output = Result<U>> + Send + 'static,
+    {
         let (commands, input) = mpsc::channel(8);
         let (output, events) = mpsc::channel(2);
         let (source, mut scripted) = mpsc::channel(8);
@@ -1289,6 +1402,7 @@ mod tests {
                     }
                 }
             },
+            open_udp,
         ));
         (
             commands,
@@ -1370,6 +1484,19 @@ mod tests {
             Some(PhoneEvent::RemoteVideoFrame { frame, .. }) => frame,
             event => panic!("unexpected event {event:?}"),
         }
+    }
+
+    async fn wait_for(mut condition: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(1), async move {
+            loop {
+                if condition() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("condition was not met");
     }
 
     #[tokio::test]
@@ -1460,6 +1587,154 @@ mod tests {
         }
         assert!(pending.try_recv().is_err());
         view.stop().await;
+    }
+
+    #[tokio::test]
+    async fn udp_activation_waits_for_a_keyframe_and_preserves_display_progress() {
+        let state = SharedUdp::default();
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let factory_state = state.clone();
+        let factory_notify = notify.clone();
+        let (commands, mut events, source, _control, _task) =
+            video_worker_with_udp(false, true, move |_, _, _| {
+                let state = factory_state.clone();
+                let notify = factory_notify.clone();
+                async move {
+                    state.lock().unwrap().opens += 1;
+                    Ok(ScriptedUdp { state, notify })
+                }
+            });
+        commands.send(CommandMessage::Mode(true)).await.unwrap();
+        commands
+            .send(CommandMessage::Udp(
+                "127.0.0.1:9".parse().unwrap(),
+                edge_video::Keys::generate(),
+            ))
+            .await
+            .unwrap();
+        wait_for(|| state.lock().unwrap().opens == 1).await;
+
+        source.send(Ok(encoded(vec![1]))).await.unwrap();
+        assert_eq!(next_video_frame(&mut events).await.frame_id, 1);
+        state.lock().unwrap().reports.push_back(None);
+        notify.notify_one();
+        wait_for(|| state.lock().unwrap().confirmed).await;
+
+        let mut delta = encoded(vec![2]);
+        delta.keyframe = false;
+        source.send(Ok(delta)).await.unwrap();
+        assert_eq!(next_video_frame(&mut events).await.frame_id, 2);
+
+        let payload = vec![3; REMOTE_VIEW_MAX_JPEG + 1];
+        source.send(Ok(encoded(payload.clone()))).await.unwrap();
+        wait_for(|| state.lock().unwrap().frames.len() == 1).await;
+        let mut after_activation = encoded(vec![4]);
+        after_activation.keyframe = false;
+        source.send(Ok(after_activation)).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), events.recv())
+                .await
+                .is_err(),
+            "UDP activation emitted an unexpected TCP event"
+        );
+        assert_eq!(state.lock().unwrap().frames.len(), 1);
+
+        {
+            let state = state.lock().unwrap();
+            let (frame_id, keyframe, bytes) = &state.frames[0];
+            assert_eq!(*frame_id, 3);
+            assert!(*keyframe);
+            match edge_protocol::decode_frame(bytes).unwrap() {
+                edge_protocol::Frame::Phone(PhoneEvent::RemoteVideoFrame {
+                    frame,
+                    keyframe,
+                    codec,
+                }) => {
+                    assert!(keyframe);
+                    assert_eq!(codec, "hev1.1.6.L153.B0");
+                    assert_eq!(frame.frame_id, 3);
+                    assert_eq!(frame.jpeg, payload);
+                }
+                frame => panic!("unexpected UDP frame {frame:?}"),
+            }
+        }
+
+        commands.send(CommandMessage::Ack(2)).await.unwrap();
+        wait_for(|| state.lock().unwrap().frames.len() == 2).await;
+        let state = state.lock().unwrap();
+        assert_eq!(state.frames[1].0, 4);
+        assert!(!state.frames[1].1);
+    }
+
+    #[tokio::test]
+    async fn udp_open_failure_preserves_the_tcp_chain_and_window() {
+        let (attempt_tx, attempt_rx) = tokio::sync::oneshot::channel();
+        let mut attempt_tx = Some(attempt_tx);
+        let (commands, mut events, source, _control, _task) =
+            video_worker_with_udp(false, false, move |_, _, _| {
+                let attempt = attempt_tx.take();
+                async move {
+                    if let Some(attempt) = attempt {
+                        let _ = attempt.send(());
+                    }
+                    let result: Result<crate::phone_remote_udp::Stream> =
+                        Err(anyhow::anyhow!("scripted UDP open failure"));
+                    result
+                }
+            });
+        source.send(Ok(encoded(vec![1]))).await.unwrap();
+        assert_eq!(next_video_frame(&mut events).await.frame_id, 1);
+        source.send(Ok(encoded(vec![2]))).await.unwrap();
+        commands
+            .send(CommandMessage::Udp(
+                "127.0.0.1:9".parse().unwrap(),
+                edge_video::Keys::generate(),
+            ))
+            .await
+            .unwrap();
+        attempt_rx.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), events.recv())
+                .await
+                .is_err(),
+            "UDP open failure released the in-flight window"
+        );
+        commands.send(CommandMessage::Ack(1)).await.unwrap();
+        assert_eq!(next_video_frame(&mut events).await.frame_id, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_udp_timeout_preserves_the_tcp_chain_and_window() {
+        let (opened_tx, opened_rx) = tokio::sync::oneshot::channel();
+        let mut opened_tx = Some(opened_tx);
+        let (commands, mut events, source, _control, _task) =
+            video_worker_with_udp(false, false, move |phone, keys, mode| {
+                let opened = opened_tx.take();
+                async move {
+                    let result = crate::phone_remote_udp::Stream::open(phone, &keys, mode).await;
+                    if result.is_ok()
+                        && let Some(opened) = opened
+                    {
+                        let _ = opened.send(());
+                    }
+                    result
+                }
+            });
+        source.send(Ok(encoded(vec![1]))).await.unwrap();
+        assert_eq!(next_video_frame(&mut events).await.frame_id, 1);
+        source.send(Ok(encoded(vec![2]))).await.unwrap();
+        commands
+            .send(CommandMessage::Udp(
+                "127.0.0.1:9".parse().unwrap(),
+                edge_video::Keys::generate(),
+            ))
+            .await
+            .unwrap();
+        opened_rx.await.unwrap();
+        tokio::time::advance(Duration::from_millis(3_001)).await;
+        assert!(events.try_recv().is_err());
+        commands.send(CommandMessage::Ack(1)).await.unwrap();
+        assert_eq!(next_video_frame(&mut events).await.frame_id, 2);
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@ libei = ["edge-linux-input/libei"]
 
 [dependencies]
 anyhow.workspace = true
+async-trait = "0.1"
 clap.workspace = true
 edge-common = { path = "../../crates/edge-common" }
 edge-control = { path = "../../crates/edge-control", features = ["tokio"] }
