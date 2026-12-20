@@ -123,13 +123,13 @@ impl Stream {
 
     /// When there's next something to send.
     pub fn wake(&self) -> Option<Instant> {
-        let now = std::time::Instant::now();
-        self.sender.next_wake(now).map(Instant::from_std)
+        let now = Instant::now();
+        self.sender.next_wake(now.into_std()).map(Instant::from_std)
     }
 
     /// Sends what pacing allows now.
     pub async fn flush(&mut self) {
-        let now = std::time::Instant::now();
+        let now = Instant::now().into_std();
         while let Some(datagram) = self.sender.poll_transmit(now) {
             if self.loss > 0.0 && self.roll() < self.loss {
                 self.dropped += 1;
@@ -157,7 +157,7 @@ impl Stream {
         };
         if let Err(error) = self
             .sender
-            .receive(&buffer[..read], std::time::Instant::now())
+            .receive(&buffer[..read], Instant::now().into_std())
         {
             tracing::debug!(%error, "ignored a video datagram");
             return None;
@@ -213,5 +213,26 @@ impl Stream {
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
         (self.rng >> 11) as f64 / (1_u64 << 53) as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_health_uses_the_deterministic_clock() {
+        let phone = "127.0.0.1:9".parse().unwrap();
+        let stream = Stream::open(phone, &Keys::generate(), Mode::Text)
+            .await
+            .unwrap();
+        assert_eq!(stream.health(), Health::Waiting);
+        tokio::time::advance(Duration::from_millis(3_000)).await;
+        assert_eq!(stream.health(), Health::Waiting);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            stream.health(),
+            Health::Failed("the phone never answered on UDP")
+        );
     }
 }

@@ -1247,6 +1247,10 @@ mod tests {
         }
     }
 
+    type ObservedControl = tokio::sync::oneshot::Receiver<
+        std::sync::Arc<std::sync::Mutex<crate::phone_remote_video::SourceControl>>,
+    >;
+
     fn video_worker(
         control: bool,
         chunked: bool,
@@ -1254,11 +1258,13 @@ mod tests {
         mpsc::Sender<CommandMessage>,
         mpsc::Receiver<PhoneEvent>,
         mpsc::Sender<Result<crate::phone_remote_video::Encoded>>,
+        ObservedControl,
         crate::AbortOnDropTask,
     ) {
         let (commands, input) = mpsc::channel(8);
         let (output, events) = mpsc::channel(2);
         let (source, mut scripted) = mpsc::channel(8);
+        let (control_tx, control_rx) = tokio::sync::oneshot::channel();
         let control_state =
             control.then(|| tokio::sync::watch::channel(crate::tray::TrayStatus::default()).1);
         let task = tokio::spawn(run_video(
@@ -1273,15 +1279,24 @@ mod tests {
             },
             input,
             output,
-            move |_, frames| async move {
-                while let Some(frame) = scripted.recv().await {
-                    if frames.send(frame).await.is_err() {
-                        break;
+            move |source_control, frames| {
+                let _ = control_tx.send(source_control);
+                async move {
+                    while let Some(frame) = scripted.recv().await {
+                        if frames.send(frame).await.is_err() {
+                            break;
+                        }
                     }
                 }
             },
         ));
-        (commands, events, source, crate::AbortOnDropTask(task))
+        (
+            commands,
+            events,
+            source,
+            control_rx,
+            crate::AbortOnDropTask(task),
+        )
     }
 
     #[tokio::test]
@@ -1290,7 +1305,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
-        let (commands, mut events, source, _task) = video_worker(true, false);
+        let (commands, mut events, source, _control, _task) = video_worker(true, false);
         source.send(Ok(encoded(vec![0, 0, 1, 38]))).await.unwrap();
         let frame = match events.recv().await {
             Some(PhoneEvent::RemoteVideoFrame {
@@ -1358,8 +1373,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keyframe_clears_in_flight_without_draining_the_queued_frame() {
+        let (commands, mut events, source, control, _task) = video_worker(false, false);
+        let control = control.await.unwrap();
+        source.send(Ok(encoded(vec![1]))).await.unwrap();
+        assert_eq!(next_video_frame(&mut events).await.frame_id, 1);
+        source.send(Ok(encoded(vec![2]))).await.unwrap();
+        commands.send(CommandMessage::Keyframe).await.unwrap();
+
+        assert_eq!(next_video_frame(&mut events).await.frame_id, 2);
+        assert!(control.lock().unwrap().restart);
+    }
+
+    #[tokio::test]
+    async fn media_mode_restarts_the_source_and_releases_queued_keyframes() {
+        let (commands, mut events, source, control, _task) = video_worker(false, false);
+        let control = control.await.unwrap();
+        source.send(Ok(encoded(vec![1]))).await.unwrap();
+        assert_eq!(next_video_frame(&mut events).await.frame_id, 1);
+        source.send(Ok(encoded(vec![2]))).await.unwrap();
+        source.send(Ok(encoded(vec![3]))).await.unwrap();
+        commands.send(CommandMessage::Mode(true)).await.unwrap();
+
+        assert_eq!(next_video_frame(&mut events).await.frame_id, 2);
+        assert_eq!(next_video_frame(&mut events).await.frame_id, 3);
+        let control = control.lock().unwrap();
+        assert_eq!(control.mode, crate::phone_remote_video::Mode::Media);
+        assert!(control.restart);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ack_silence_expires_at_the_current_threshold_and_ends_the_worker() {
+        let (commands, mut events, source, _control, mut task) = video_worker(false, false);
+        source.send(Ok(encoded(vec![1]))).await.unwrap();
+        assert_eq!(next_video_frame(&mut events).await.frame_id, 1);
+
+        tokio::time::advance(Duration::from_millis(3_900)).await;
+        assert!(events.try_recv().is_err());
+        tokio::time::advance(Duration::from_millis(200)).await;
+        match events.recv().await {
+            Some(PhoneEvent::RemoteViewStatus {
+                view_id: 8,
+                active: false,
+                control: false,
+                error: Some(error),
+            }) => assert_eq!(
+                error,
+                "Phone stopped displaying frames; open live view again"
+            ),
+            event => panic!("unexpected event {event:?}"),
+        }
+        drop(commands);
+        (&mut task.0).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bounded_commands_drop_quietly_but_input_reports_backpressure() {
+        let (commands, mut pending) = mpsc::channel(8);
+        let (_output, events) = mpsc::channel(2);
+        let view = RemoteView {
+            view_id: 8,
+            control: true,
+            video: true,
+            commands,
+            events,
+            task: crate::AbortOnDropTask(tokio::spawn(std::future::pending())),
+        };
+        for _ in 0..8 {
+            view.keyframe();
+        }
+        view.ack(99);
+        let error = view
+            .input(
+                1,
+                RemoteAction::Key {
+                    key: RemoteKey::Enter,
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Too many pending actions"));
+        for _ in 0..8 {
+            assert!(matches!(
+                pending.recv().await,
+                Some(CommandMessage::Keyframe)
+            ));
+        }
+        assert!(pending.try_recv().is_err());
+        view.stop().await;
+    }
+
+    #[tokio::test]
     async fn initial_text_mode_waits_for_display_acknowledgement() {
-        let (commands, mut events, source, _task) = video_worker(false, false);
+        let (commands, mut events, source, _control, _task) = video_worker(false, false);
         source.send(Ok(encoded(vec![1]))).await.unwrap();
         source.send(Ok(encoded(vec![2]))).await.unwrap();
         assert_eq!(next_video_frame(&mut events).await.frame_id, 1);
@@ -1375,7 +1480,7 @@ mod tests {
 
     #[tokio::test]
     async fn cumulative_display_acknowledgements_release_media_backpressure() {
-        let (commands, mut events, source, _task) = video_worker(false, false);
+        let (commands, mut events, source, _control, _task) = video_worker(false, false);
         commands.send(CommandMessage::Mode(true)).await.unwrap();
         for byte in 1..=6 {
             source.send(Ok(encoded(vec![byte]))).await.unwrap();
@@ -1407,7 +1512,7 @@ mod tests {
 
     #[tokio::test]
     async fn chunked_video_frames_emit_ordered_chunks_then_an_empty_terminal_frame() {
-        let (_commands, mut events, source, _task) = video_worker(false, true);
+        let (_commands, mut events, source, _control, _task) = video_worker(false, true);
         let payload: Vec<u8> = (0..REMOTE_VIEW_CHUNK_BYTES * 2 + 17)
             .map(|index| (index % 251) as u8)
             .collect();
