@@ -1772,6 +1772,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_an_active_video_view_aborts_its_source_without_resume() {
+        struct SourceStopped(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for SourceStopped {
+            fn drop(&mut self) {
+                if let Some(stopped) = self.0.take() {
+                    let _ = stopped.send(());
+                }
+            }
+        }
+
+        let (commands, input) = mpsc::channel(8);
+        let (output, events) = mpsc::channel(2);
+        let (source, mut scripted) = mpsc::channel(8);
+        let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(run_video(
+            Worker {
+                view_id: 8,
+                control: false,
+                clipboard: None,
+                _owner: None,
+                control_state: None,
+                limits: CaptureLimits::new(false, None),
+                chunked: false,
+            },
+            input,
+            output,
+            move |_, frames| async move {
+                let _stopped = SourceStopped(Some(stopped_tx));
+                while let Some(frame) = scripted.recv().await {
+                    if frames.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+            },
+            |phone, keys, mode| async move {
+                crate::phone_remote_udp::Stream::open(phone, &keys, mode).await
+            },
+        ));
+        let view = RemoteView {
+            view_id: 8,
+            control: false,
+            video: true,
+            commands,
+            events,
+            task: crate::AbortOnDropTask(task),
+        };
+        let mut remote = Some(view);
+        source.send(Ok(encoded(vec![1]))).await.unwrap();
+        match changed(&mut remote).await {
+            Some(PhoneEvent::RemoteVideoFrame { frame, .. }) => assert_eq!(frame.frame_id, 1),
+            event => panic!("unexpected event {event:?}"),
+        }
+
+        drop(remote.take());
+        stopped_rx.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), changed(&mut remote))
+                .await
+                .is_err(),
+            "dropping the active Video view resumed or emitted more work"
+        );
+    }
+
+    #[tokio::test]
     async fn bounded_commands_drop_quietly_but_input_reports_backpressure() {
         let (commands, mut pending) = mpsc::channel(8);
         let (_output, events) = mpsc::channel(2);
@@ -2114,7 +2178,7 @@ mod tests {
     async fn unconfirmed_udp_timeout_preserves_the_tcp_chain_and_window() {
         let (opened_tx, opened_rx) = tokio::sync::oneshot::channel();
         let mut opened_tx = Some(opened_tx);
-        let (commands, mut events, source, _control, _task) =
+        let (commands, mut events, source, control, _task) =
             video_worker_with_udp(false, false, move |phone, keys, mode| {
                 let opened = opened_tx.take();
                 async move {
@@ -2127,9 +2191,12 @@ mod tests {
                     result
                 }
             });
+        let control = control.await.unwrap();
         source.send(Ok(encoded(vec![1]))).await.unwrap();
         assert_eq!(next_video_frame(&mut events).await.frame_id, 1);
         source.send(Ok(encoded(vec![2]))).await.unwrap();
+        control.lock().unwrap().max_kbps = Some(4_500);
+        control.lock().unwrap().restart = false;
         commands
             .send(CommandMessage::Udp(
                 "127.0.0.1:9".parse().unwrap(),
@@ -2140,6 +2207,8 @@ mod tests {
         opened_rx.await.unwrap();
         tokio::time::advance(Duration::from_millis(3_001)).await;
         assert!(events.try_recv().is_err());
+        assert_eq!(control.lock().unwrap().max_kbps, Some(4_500));
+        assert!(!control.lock().unwrap().restart);
         commands.send(CommandMessage::Ack(1)).await.unwrap();
         assert_eq!(next_video_frame(&mut events).await.frame_id, 2);
     }
