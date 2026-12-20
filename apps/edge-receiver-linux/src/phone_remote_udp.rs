@@ -192,7 +192,7 @@ impl Stream {
                 Health::Failed("the phone never answered on UDP")
             }
             None => Health::Waiting,
-            Some(heard) if self.live && heard.elapsed() > SILENCE_TIMEOUT => {
+            Some(heard) if self.live && now.into_std().duration_since(heard) > SILENCE_TIMEOUT => {
                 Health::Failed("the phone stopped answering on UDP")
             }
             Some(_) => Health::Working,
@@ -276,6 +276,37 @@ impl VideoUdp for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn live_health_uses_the_deterministic_clock() {
+        let phone = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let phone_addr = phone.local_addr().unwrap();
+        let keys = Keys::generate();
+        let mut assembler = edge_video::Assembler::new(&keys, 4 * 1024 * 1024);
+        let mut stream = Stream::open(phone_addr, &keys, Mode::Text).await.unwrap();
+        stream.flush().await;
+
+        let mut datagram = vec![0_u8; 2048];
+        let (read, source) = phone.recv_from(&mut datagram).await.unwrap();
+        let now = Instant::now().into_std();
+        assembler.receive(&datagram[..read], now).unwrap();
+        let edge_video::Output::Transmit(report) = assembler.poll(now).unwrap() else {
+            panic!("probe did not produce a report");
+        };
+        phone.send_to(&report, source).await.unwrap();
+        stream.receive(&mut datagram).await;
+        assert!(stream.confirmed());
+        stream.activate();
+        assert_eq!(stream.health(), Health::Working);
+
+        tokio::time::advance(Duration::from_millis(2_000)).await;
+        assert_eq!(stream.health(), Health::Working);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            stream.health(),
+            Health::Failed("the phone stopped answering on UDP")
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn unconfirmed_health_uses_the_deterministic_clock() {

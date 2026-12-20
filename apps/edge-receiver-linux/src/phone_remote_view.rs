@@ -1399,6 +1399,13 @@ mod tests {
         link: SharedLossyLink,
     }
 
+    fn udp_rate_limits(mode: crate::phone_remote_video::Mode) -> (u32, u32) {
+        match mode {
+            crate::phone_remote_video::Mode::Text => (1_000, 20_000),
+            crate::phone_remote_video::Mode::Media => (2_000, 20_000),
+        }
+    }
+
     impl LossyUdp {
         fn roll(&mut self) -> f64 {
             let mut link = self.link.lock().unwrap();
@@ -1433,10 +1440,7 @@ mod tests {
         }
 
         fn set_mode(&mut self, mode: crate::phone_remote_video::Mode) {
-            let (min, max) = match mode {
-                crate::phone_remote_video::Mode::Text => (1_000, 20_000),
-                crate::phone_remote_video::Mode::Media => (2_000, 20_000),
-            };
+            let (min, max) = udp_rate_limits(mode);
             self.sender.rate_mut().set_limits(min, max);
         }
 
@@ -1525,10 +1529,7 @@ mod tests {
             let link = factory_link.clone();
             let notify = factory_notify.clone();
             async move {
-                let (min, max) = match mode {
-                    crate::phone_remote_video::Mode::Text => (1_000, 20_000),
-                    crate::phone_remote_video::Mode::Media => (2_000, 20_000),
-                };
+                let (min, max) = udp_rate_limits(mode);
                 let now = Instant::now();
                 Ok(LossyUdp {
                     sender: edge_video::Sender::new(
