@@ -39,7 +39,7 @@ fn test_loss() -> f64 {
 }
 
 /// The bitrate range rate control works within, kbit/s.
-fn limits(mode: Mode) -> (u32, u32) {
+pub(crate) fn limits(mode: Mode) -> (u32, u32) {
     match mode {
         Mode::Text => (1_000, 20_000),
         Mode::Media => (2_000, 20_000),
@@ -56,12 +56,26 @@ pub(crate) enum Health {
     Failed(&'static str),
 }
 
+#[async_trait::async_trait]
+pub(crate) trait VideoUdp: Send {
+    fn wake(&self) -> Option<Instant>;
+    fn confirmed(&self) -> bool;
+    fn live(&self) -> bool;
+    fn activate(&mut self);
+    fn set_mode(&mut self, mode: Mode);
+    fn send_frame(&mut self, frame_id: u64, keyframe: bool, payload: Vec<u8>) -> Result<()>;
+    async fn flush(&mut self);
+    async fn receive(&mut self, buffer: &mut [u8]) -> Option<Option<u32>>;
+    fn health(&self) -> Health;
+    fn report(&mut self, view_id: u64);
+}
+
 pub(crate) struct Stream {
     socket: UdpSocket,
     sender: Sender,
     opened: Instant,
     /// Frames go over this stream (from a keyframe on).
-    pub live: bool,
+    live: bool,
     /// The bitrate cap last handed to the encoder.
     applied_kbps: Option<u32>,
     loss: f64,
@@ -123,13 +137,13 @@ impl Stream {
 
     /// When there's next something to send.
     pub fn wake(&self) -> Option<Instant> {
-        let now = std::time::Instant::now();
-        self.sender.next_wake(now).map(Instant::from_std)
+        let now = Instant::now();
+        self.sender.next_wake(now.into_std()).map(Instant::from_std)
     }
 
     /// Sends what pacing allows now.
     pub async fn flush(&mut self) {
-        let now = std::time::Instant::now();
+        let now = Instant::now().into_std();
         while let Some(datagram) = self.sender.poll_transmit(now) {
             if self.loss > 0.0 && self.roll() < self.loss {
                 self.dropped += 1;
@@ -157,7 +171,7 @@ impl Stream {
         };
         if let Err(error) = self
             .sender
-            .receive(&buffer[..read], std::time::Instant::now())
+            .receive(&buffer[..read], Instant::now().into_std())
         {
             tracing::debug!(%error, "ignored a video datagram");
             return None;
@@ -178,7 +192,7 @@ impl Stream {
                 Health::Failed("the phone never answered on UDP")
             }
             None => Health::Waiting,
-            Some(heard) if self.live && heard.elapsed() > SILENCE_TIMEOUT => {
+            Some(heard) if self.live && now.into_std().duration_since(heard) > SILENCE_TIMEOUT => {
                 Health::Failed("the phone stopped answering on UDP")
             }
             Some(_) => Health::Working,
@@ -213,5 +227,130 @@ impl Stream {
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
         (self.rng >> 11) as f64 / (1_u64 << 53) as f64
+    }
+}
+
+#[async_trait::async_trait]
+impl VideoUdp for Stream {
+    fn wake(&self) -> Option<Instant> {
+        self.wake()
+    }
+
+    fn confirmed(&self) -> bool {
+        self.confirmed()
+    }
+
+    fn live(&self) -> bool {
+        self.live
+    }
+
+    fn activate(&mut self) {
+        self.live = true;
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        self.set_mode(mode);
+    }
+
+    fn send_frame(&mut self, frame_id: u64, keyframe: bool, payload: Vec<u8>) -> Result<()> {
+        self.send_frame(frame_id, keyframe, payload)
+    }
+
+    async fn flush(&mut self) {
+        self.flush().await;
+    }
+
+    async fn receive(&mut self, buffer: &mut [u8]) -> Option<Option<u32>> {
+        self.receive(buffer).await
+    }
+
+    fn health(&self) -> Health {
+        self.health()
+    }
+
+    fn report(&mut self, view_id: u64) {
+        self.report(view_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn socket_send_errors_are_loss_not_health_failures() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let now = Instant::now();
+        let keys = Keys::generate();
+        let mut stream = Stream {
+            socket,
+            sender: Sender::new(&keys, RateControl::new(1_000, 20_000), now.into_std()),
+            opened: now,
+            live: false,
+            applied_kbps: None,
+            loss: 0.0,
+            rng: 1,
+            dropped: 0,
+            logged: now,
+        };
+        assert!(stream.socket.send(b"probe").await.is_err());
+
+        stream.flush().await;
+        assert_eq!(stream.sender.stats().probes, 1);
+        assert_eq!(stream.health(), Health::Waiting);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_health_uses_the_deterministic_clock() {
+        let phone = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let phone_addr = phone.local_addr().unwrap();
+        let keys = Keys::generate();
+        let mut assembler = edge_video::Assembler::new(&keys, 4 * 1024 * 1024);
+        let mut stream = Stream::open(phone_addr, &keys, Mode::Text).await.unwrap();
+        stream.loss = 0.0;
+        stream.flush().await;
+
+        let mut datagram = vec![0_u8; 2048];
+        let (read, source) =
+            tokio::time::timeout(Duration::from_millis(100), phone.recv_from(&mut datagram))
+                .await
+                .expect("phone did not receive the UDP probe")
+                .unwrap();
+        let now = Instant::now().into_std();
+        assembler.receive(&datagram[..read], now).unwrap();
+        let edge_video::Output::Transmit(report) = assembler.poll(now).unwrap() else {
+            panic!("probe did not produce a report");
+        };
+        phone.send_to(&report, source).await.unwrap();
+        tokio::time::timeout(Duration::from_millis(100), stream.receive(&mut datagram))
+            .await
+            .expect("stream did not receive the UDP report");
+        assert!(stream.confirmed());
+        stream.activate();
+        assert_eq!(stream.health(), Health::Working);
+
+        tokio::time::advance(Duration::from_millis(2_000)).await;
+        assert_eq!(stream.health(), Health::Working);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            stream.health(),
+            Health::Failed("the phone stopped answering on UDP")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_health_uses_the_deterministic_clock() {
+        let phone = "127.0.0.1:9".parse().unwrap();
+        let stream = Stream::open(phone, &Keys::generate(), Mode::Text)
+            .await
+            .unwrap();
+        assert_eq!(stream.health(), Health::Waiting);
+        tokio::time::advance(Duration::from_millis(3_000)).await;
+        assert_eq!(stream.health(), Health::Waiting);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            stream.health(),
+            Health::Failed("the phone never answered on UDP")
+        );
     }
 }

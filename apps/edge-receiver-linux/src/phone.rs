@@ -3362,6 +3362,94 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn replaced_and_disconnected_views_do_not_resume_on_reconnect() {
+        let entry = || {
+            Entry::Pinned(PinnedPhone {
+                fingerprint: "phone".into(),
+                allowed_features: BTreeSet::from([PhoneFeature::RemoteView]),
+                extra_features: BTreeSet::new(),
+            })
+        };
+        let mut session = start_session_with_features(FAST, entry(), false, true).await;
+        for view_id in 1..=2 {
+            write_secure_frame(
+                &mut session.phone,
+                &Frame::Phone(PhoneEvent::RemoteViewRequest {
+                    view_id,
+                    enabled: true,
+                    control: false,
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                next_frame(&mut session.phone).await,
+                Frame::Phone(PhoneEvent::RemoteViewStatus {
+                    view_id: received,
+                    active: true,
+                    control: false,
+                    error: None,
+                }) if received == view_id
+            ));
+        }
+        write_secure_frame(
+            &mut session.phone,
+            &Frame::Phone(PhoneEvent::RemoteViewRequest {
+                view_id: 3,
+                enabled: false,
+                control: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            next_frame(&mut session.phone).await,
+            Frame::Phone(PhoneEvent::RemoteViewStatus {
+                view_id: 3,
+                active: false,
+                control: false,
+                error: None,
+            })
+        ));
+        drop(session.phone);
+        time::timeout(Duration::from_secs(5), session.ended)
+            .await
+            .expect("session should end")
+            .unwrap()
+            .unwrap();
+
+        let mut reopened = start_session_with_features(FAST, entry(), false, true).await;
+        write_secure_frame(
+            &mut reopened.phone,
+            &Frame::Heartbeat(Heartbeat { sequence: 77 }),
+        )
+        .await
+        .unwrap();
+        loop {
+            match next_frame(&mut reopened.phone).await {
+                Frame::Heartbeat(Heartbeat { sequence: 77 }) => break,
+                Frame::Phone(PhoneEvent::RemoteViewStatus { .. }) => {
+                    panic!("a view resumed after reconnect")
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            time::timeout(Duration::from_millis(150), async {
+                loop {
+                    if let Frame::Phone(PhoneEvent::RemoteViewStatus { .. }) =
+                        read_secure_frame(&mut reopened.phone).await.unwrap()
+                    {
+                        panic!("a view resumed after reconnect");
+                    }
+                }
+            })
+            .await
+            .is_err()
+        );
+    }
+
     // ---- Live grants ----
 
     /// A pinned phone with a running session that speaks `phone-grants-v1`.
