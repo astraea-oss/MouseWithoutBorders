@@ -1447,13 +1447,6 @@ mod tests {
         link: SharedLossyLink,
     }
 
-    fn udp_rate_limits(mode: crate::phone_remote_video::Mode) -> (u32, u32) {
-        match mode {
-            crate::phone_remote_video::Mode::Text => (1_000, 20_000),
-            crate::phone_remote_video::Mode::Media => (2_000, 20_000),
-        }
-    }
-
     impl LossyUdp {
         fn roll(&mut self) -> f64 {
             let mut link = self.link.lock().unwrap();
@@ -1488,7 +1481,7 @@ mod tests {
         }
 
         fn set_mode(&mut self, mode: crate::phone_remote_video::Mode) {
-            let (min, max) = udp_rate_limits(mode);
+            let (min, max) = crate::phone_remote_udp::limits(mode);
             self.sender.rate_mut().set_limits(min, max);
         }
 
@@ -1554,7 +1547,10 @@ mod tests {
                     Health::Failed("the phone never answered on UDP")
                 }
                 None => Health::Waiting,
-                Some(heard) if self.live && heard.elapsed() > Duration::from_secs(2) => {
+                Some(heard)
+                    if self.live
+                        && now.into_std().duration_since(heard) > Duration::from_secs(2) =>
+                {
                     Health::Failed("the phone stopped answering on UDP")
                 }
                 Some(_) => Health::Working,
@@ -1577,7 +1573,7 @@ mod tests {
             let link = factory_link.clone();
             let notify = factory_notify.clone();
             async move {
-                let (min, max) = udp_rate_limits(mode);
+                let (min, max) = crate::phone_remote_udp::limits(mode);
                 let now = Instant::now();
                 Ok(LossyUdp {
                     sender: edge_video::Sender::new(

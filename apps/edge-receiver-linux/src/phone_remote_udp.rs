@@ -39,7 +39,7 @@ fn test_loss() -> f64 {
 }
 
 /// The bitrate range rate control works within, kbit/s.
-fn limits(mode: Mode) -> (u32, u32) {
+pub(crate) fn limits(mode: Mode) -> (u32, u32) {
     match mode {
         Mode::Text => (1_000, 20_000),
         Mode::Media => (2_000, 20_000),
