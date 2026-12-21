@@ -1281,8 +1281,6 @@ mod tests {
         frames: Vec<(u64, bool, Vec<u8>)>,
         modes: Vec<crate::phone_remote_video::Mode>,
         flushes: usize,
-        fail_socket_sends: bool,
-        socket_errors: usize,
     }
 
     impl Default for ScriptedUdpState {
@@ -1296,8 +1294,6 @@ mod tests {
                 frames: Vec::new(),
                 modes: Vec::new(),
                 flushes: 0,
-                fail_socket_sends: false,
-                socket_errors: 0,
             }
         }
     }
@@ -1341,9 +1337,6 @@ mod tests {
         async fn flush(&mut self) {
             let mut state = self.state.lock().unwrap();
             state.flushes += 1;
-            if state.fail_socket_sends {
-                state.socket_errors += 1;
-            }
         }
 
         async fn receive(&mut self, _buffer: &mut [u8]) -> Option<Option<u32>> {
@@ -1366,6 +1359,61 @@ mod tests {
         }
 
         fn report(&mut self, _view_id: u64) {}
+    }
+
+    struct ObservedStream {
+        stream: crate::phone_remote_udp::Stream,
+        dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for ObservedStream {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::phone_remote_udp::VideoUdp for ObservedStream {
+        fn wake(&self) -> Option<Instant> {
+            self.stream.wake()
+        }
+
+        fn confirmed(&self) -> bool {
+            self.stream.confirmed()
+        }
+
+        fn live(&self) -> bool {
+            crate::phone_remote_udp::VideoUdp::live(&self.stream)
+        }
+
+        fn activate(&mut self) {
+            crate::phone_remote_udp::VideoUdp::activate(&mut self.stream);
+        }
+
+        fn set_mode(&mut self, mode: crate::phone_remote_video::Mode) {
+            self.stream.set_mode(mode);
+        }
+
+        fn send_frame(&mut self, frame_id: u64, keyframe: bool, payload: Vec<u8>) -> Result<()> {
+            self.stream.send_frame(frame_id, keyframe, payload)
+        }
+
+        async fn flush(&mut self) {
+            self.stream.flush().await;
+        }
+
+        async fn receive(&mut self, buffer: &mut [u8]) -> Option<Option<u32>> {
+            self.stream.receive(buffer).await
+        }
+
+        fn health(&self) -> crate::phone_remote_udp::Health {
+            self.stream.health()
+        }
+
+        fn report(&mut self, view_id: u64) {
+            self.stream.report(view_id);
+        }
     }
 
     type SharedLossyLink = std::sync::Arc<std::sync::Mutex<LossyLinkState>>;
@@ -2022,40 +2070,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn socket_send_errors_are_loss_not_immediate_fallback() {
-        let ((commands, mut events, source, _control, _task), state, notify) =
-            scripted_udp_worker(false, false);
-        commands.send(CommandMessage::Mode(true)).await.unwrap();
-        commands
-            .send(CommandMessage::Udp(
-                "127.0.0.1:9".parse().unwrap(),
-                edge_video::Keys::generate(),
-            ))
-            .await
-            .unwrap();
-        wait_for(|| state.lock().unwrap().opens == 1).await;
-        state.lock().unwrap().reports.push_back(None);
-        notify.notify_one();
-        wait_for(|| state.lock().unwrap().confirmed).await;
-        source.send(Ok(encoded(vec![1]))).await.unwrap();
-        wait_for(|| state.lock().unwrap().frames.len() == 1).await;
-
-        state.lock().unwrap().fail_socket_sends = true;
-        source.send(Ok(encoded(vec![2]))).await.unwrap();
-        source.send(Ok(encoded(vec![3]))).await.unwrap();
-        wait_for(|| {
-            state.lock().unwrap().frames.len() == 3 && state.lock().unwrap().socket_errors >= 2
-        })
-        .await;
-        assert!(events.try_recv().is_err());
-        assert!(state.lock().unwrap().live);
-        assert_eq!(
-            state.lock().unwrap().health,
-            crate::phone_remote_udp::Health::Working
-        );
-    }
-
     #[tokio::test(start_paused = true)]
     async fn lossy_udp_recovers_while_the_display_window_is_full() {
         let ((commands, mut events, source, _control, _task), link, _notify) = lossy_udp_worker();
@@ -2178,17 +2192,20 @@ mod tests {
     async fn unconfirmed_udp_timeout_preserves_the_tcp_chain_and_window() {
         let (opened_tx, opened_rx) = tokio::sync::oneshot::channel();
         let mut opened_tx = Some(opened_tx);
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let factory_dropped = dropped.clone();
         let (commands, mut events, source, control, _task) =
             video_worker_with_udp(false, false, move |phone, keys, mode| {
                 let opened = opened_tx.take();
+                let dropped = factory_dropped.clone();
                 async move {
                     let result = crate::phone_remote_udp::Stream::open(phone, &keys, mode).await;
-                    if result.is_ok()
-                        && let Some(opened) = opened
-                    {
-                        let _ = opened.send(());
-                    }
-                    result
+                    result.map(|stream| {
+                        if let Some(opened) = opened {
+                            let _ = opened.send(());
+                        }
+                        ObservedStream { stream, dropped }
+                    })
                 }
             });
         let control = control.await.unwrap();
@@ -2206,6 +2223,7 @@ mod tests {
             .unwrap();
         opened_rx.await.unwrap();
         tokio::time::advance(Duration::from_millis(3_001)).await;
+        wait_for(|| dropped.load(std::sync::atomic::Ordering::Relaxed)).await;
         assert!(events.try_recv().is_err());
         assert_eq!(control.lock().unwrap().max_kbps, Some(4_500));
         assert!(!control.lock().unwrap().restart);

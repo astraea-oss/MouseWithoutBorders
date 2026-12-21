@@ -277,6 +277,29 @@ impl VideoUdp for Stream {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn socket_send_errors_are_loss_not_health_failures() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let now = Instant::now();
+        let keys = Keys::generate();
+        let mut stream = Stream {
+            socket,
+            sender: Sender::new(&keys, RateControl::new(1_000, 20_000), now.into_std()),
+            opened: now,
+            live: false,
+            applied_kbps: None,
+            loss: 0.0,
+            rng: 1,
+            dropped: 0,
+            logged: now,
+        };
+        assert!(stream.socket.send(b"probe").await.is_err());
+
+        stream.flush().await;
+        assert_eq!(stream.sender.stats().probes, 1);
+        assert_eq!(stream.health(), Health::Waiting);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn live_health_uses_the_deterministic_clock() {
         let phone = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -284,17 +307,24 @@ mod tests {
         let keys = Keys::generate();
         let mut assembler = edge_video::Assembler::new(&keys, 4 * 1024 * 1024);
         let mut stream = Stream::open(phone_addr, &keys, Mode::Text).await.unwrap();
+        stream.loss = 0.0;
         stream.flush().await;
 
         let mut datagram = vec![0_u8; 2048];
-        let (read, source) = phone.recv_from(&mut datagram).await.unwrap();
+        let (read, source) =
+            tokio::time::timeout(Duration::from_millis(100), phone.recv_from(&mut datagram))
+                .await
+                .expect("phone did not receive the UDP probe")
+                .unwrap();
         let now = Instant::now().into_std();
         assembler.receive(&datagram[..read], now).unwrap();
         let edge_video::Output::Transmit(report) = assembler.poll(now).unwrap() else {
             panic!("probe did not produce a report");
         };
         phone.send_to(&report, source).await.unwrap();
-        stream.receive(&mut datagram).await;
+        tokio::time::timeout(Duration::from_millis(100), stream.receive(&mut datagram))
+            .await
+            .expect("stream did not receive the UDP report");
         assert!(stream.confirmed());
         stream.activate();
         assert_eq!(stream.health(), Health::Working);
