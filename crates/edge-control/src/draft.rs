@@ -252,8 +252,8 @@ pub fn validate_notification_selection(
     Ok(())
 }
 
-/// Loads, validates, and compare-and-swaps `config.toml` for both online
-/// backends (`edge-receiver-linux`) and offline UI callers (`hyprkvm-ui`).
+/// Loads, validates, and compare-and-swaps the node's settings file for both
+/// online backends (`edge-receiver-linux`) and offline UI callers (`hyprkvm-ui`).
 #[derive(Debug, Clone)]
 pub struct SettingsStore {
     path: PathBuf,
