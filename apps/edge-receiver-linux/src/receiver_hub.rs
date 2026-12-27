@@ -495,13 +495,14 @@ impl ReceiverHub {
                 &target,
                 WireAudioTarget::ToPhone { fingerprint } if *fingerprint == phone.fingerprint
             );
-            if phone.audio.is_some() && !keep {
-                if let Some(requests) = &requests {
-                    let _ = requests.send(PhoneRequest::Audio {
-                        fingerprint: phone.fingerprint.clone(),
-                        direction: None,
-                    });
-                }
+            if phone.audio.is_some()
+                && !keep
+                && let Some(requests) = &requests
+            {
+                let _ = requests.send(PhoneRequest::Audio {
+                    fingerprint: phone.fingerprint.clone(),
+                    direction: None,
+                });
             }
         }
         match target {

@@ -1617,7 +1617,7 @@ mod tests {
         let (source, mut scripted) = mpsc::channel(8);
         let (control_tx, control_rx) = tokio::sync::oneshot::channel();
         let control_state =
-            control.then(|| tokio::sync::watch::channel(crate::tray::TrayStatus::default()).1);
+            control.then(|| tokio::sync::watch::channel(edge_control::protocol::Snapshot::default()).1);
         let task = tokio::spawn(run_video(
             Worker {
                 view_id: 8,
