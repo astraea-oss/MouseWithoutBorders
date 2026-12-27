@@ -431,12 +431,15 @@ impl ClipboardSession {
                     return Ok(outcome);
                 }
                 let (width, height, bytes) = (image.width, image.height, image.png.len());
-                self.clipboard.write_image(image).await?;
-                self.apply_generation = self.apply_generation.wrapping_add(1);
-                self.tracker.mark_observed(Some(remote_id));
+                // Record phone origin before writing to the system clipboard so a
+                // concurrent PC session observing the Wayland change immediately
+                // withholds it instead of racing the write completion.
                 if let Some(origin) = self.policy.phone_origin_to_record() {
                     origin.record(remote_id);
                 }
+                self.clipboard.write_image(image).await?;
+                self.apply_generation = self.apply_generation.wrapping_add(1);
+                self.tracker.mark_observed(Some(remote_id));
                 tracing::info!(
                     width,
                     height,
@@ -504,12 +507,15 @@ impl ClipboardSession {
             outcome.activity = true;
             return Ok(outcome);
         }
-        self.clipboard.write_text(remote_text).await?;
-        self.apply_generation = self.apply_generation.wrapping_add(1);
-        self.tracker.mark_observed(Some(remote_id));
+        // Record phone origin before writing to the system clipboard so a
+        // concurrent PC session observing the Wayland change immediately
+        // withholds it instead of racing the write completion.
         if let Some(origin) = self.policy.phone_origin_to_record() {
             origin.record(remote_id);
         }
+        self.clipboard.write_text(remote_text).await?;
+        self.apply_generation = self.apply_generation.wrapping_add(1);
+        self.tracker.mark_observed(Some(remote_id));
         tracing::info!("updated Linux clipboard from peer");
         Ok(ClipboardOutcome {
             frames: Vec::new(),

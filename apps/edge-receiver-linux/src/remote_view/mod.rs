@@ -471,19 +471,8 @@ async fn run_session<S, O, I>(
 
                     match payload {
                         FramePayload::Jpeg => {
-                            let (frame, chunks) = split_frame(frame, chunked);
-                            let mut closed = false;
-                            for chunk in chunks {
-                                if events.send(chunk).await.is_err() {
-                                    closed = true;
-                                    break;
-                                }
-                            }
-                            if closed
-                                || events
-                                    .send(PhoneEvent::RemoteViewFrame(frame))
-                                    .await
-                                    .is_err()
+                            if !send_chunked(&events, frame, chunked, PhoneEvent::RemoteViewFrame)
+                                .await
                             {
                                 break;
                             }
@@ -517,27 +506,17 @@ async fn run_session<S, O, I>(
                             } else {
                                 false
                             };
-                            if !sent_udp {
-                                let (frame, chunks) = split_frame(frame, chunked);
-                                let mut closed = false;
-                                for chunk in chunks {
-                                    if events.send(chunk).await.is_err() {
-                                        closed = true;
-                                        break;
+                            if !sent_udp
+                                && !send_chunked(&events, frame, chunked, |frame| {
+                                    PhoneEvent::RemoteVideoFrame {
+                                        frame,
+                                        keyframe,
+                                        codec,
                                     }
-                                }
-                                if closed
-                                    || events
-                                        .send(PhoneEvent::RemoteVideoFrame {
-                                            frame,
-                                            keyframe,
-                                            codec,
-                                        })
-                                        .await
-                                        .is_err()
-                                {
-                                    break;
-                                }
+                                })
+                                .await
+                            {
+                                break;
                             }
                         }
                     }
@@ -587,7 +566,7 @@ async fn run_session<S, O, I>(
                             active: false,
                             control: false,
                             error: Some(
-                                "Phone stopped displaying frames; open live view again".into(),
+                                "Phone stopped displaying frames; open Remote View again".into(),
                             ),
                         })
                         .await;
@@ -597,6 +576,23 @@ async fn run_session<S, O, I>(
         }
     }
     input.release_held().await;
+}
+
+/// Sends any frame chunks followed by the trailing frame event; returns `false`
+/// if the receiver closed.
+async fn send_chunked(
+    events: &mpsc::Sender<PhoneEvent>,
+    frame: RemoteViewFrame,
+    chunked: bool,
+    wrap: impl FnOnce(RemoteViewFrame) -> PhoneEvent,
+) -> bool {
+    let (frame, chunks) = split_frame(frame, chunked);
+    for chunk in chunks {
+        if events.send(chunk).await.is_err() {
+            return false;
+        }
+    }
+    events.send(wrap(frame)).await.is_ok()
 }
 
 /// A frame too large for one message becomes ordered chunks, then the frame

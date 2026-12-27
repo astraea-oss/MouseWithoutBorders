@@ -137,7 +137,7 @@ async fn capture(limits: CaptureLimits) -> Result<(FocusedWindow, FocusRect, Vec
         let result = tokio::time::timeout(Duration::from_secs(2), async {
             let mut child = command
                 .spawn()
-                .context("Install grim on the computer to enable live view")?;
+                .context("Install grim on the computer to enable Remote View")?;
             let mut jpeg = Vec::new();
             child
                 .stdout
