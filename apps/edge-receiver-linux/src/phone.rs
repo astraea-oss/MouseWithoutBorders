@@ -3199,15 +3199,24 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(matches!(
-                next_frame(&mut session.phone).await,
-                Frame::Phone(PhoneEvent::RemoteViewStatus {
-                    view_id: received,
-                    active: true,
-                    control: false,
-                    error: None,
-                }) if received == view_id
-            ));
+            loop {
+                match next_frame(&mut session.phone).await {
+                    Frame::Phone(PhoneEvent::RemoteViewStatus {
+                        view_id: received,
+                        active: true,
+                        control: false,
+                        error: None,
+                    }) if received == view_id => break,
+                    // Headless runners without Hyprland may emit a capture error
+                    // for the previous view before the replacement arrives.
+                    Frame::Phone(PhoneEvent::RemoteViewStatus {
+                        view_id: received,
+                        error: Some(_),
+                        ..
+                    }) if received < view_id => {}
+                    other => panic!("expected active status for view {view_id}, got {other:?}"),
+                }
+            }
         }
         write_secure_frame(
             &mut session.phone,
@@ -3219,15 +3228,22 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(matches!(
-            next_frame(&mut session.phone).await,
-            Frame::Phone(PhoneEvent::RemoteViewStatus {
-                view_id: 3,
-                active: false,
-                control: false,
-                error: None,
-            })
-        ));
+        loop {
+            match next_frame(&mut session.phone).await {
+                Frame::Phone(PhoneEvent::RemoteViewStatus {
+                    view_id: 3,
+                    active: false,
+                    control: false,
+                    error: None,
+                }) => break,
+                Frame::Phone(PhoneEvent::RemoteViewStatus {
+                    view_id: 2,
+                    error: Some(_),
+                    ..
+                }) => {}
+                other => panic!("expected inactive status for view 3, got {other:?}"),
+            }
+        }
         drop(session.phone);
         time::timeout(Duration::from_secs(5), session.ended)
             .await
