@@ -431,13 +431,17 @@ impl ClipboardSession {
                     return Ok(outcome);
                 }
                 let (width, height, bytes) = (image.width, image.height, image.png.len());
-                // Record phone origin before writing to the system clipboard so a
-                // concurrent PC session observing the Wayland change immediately
-                // withholds it instead of racing the write completion.
-                if let Some(origin) = self.policy.phone_origin_to_record() {
-                    origin.record(remote_id);
-                }
+                // Protect the incoming ID before writing to the system clipboard
+                // while keeping any previously applied phone content protected
+                // until this write succeeds.
+                let pending = self
+                    .policy
+                    .phone_origin_to_record()
+                    .map(|origin| origin.begin_write(remote_id));
                 self.clipboard.write_image(image).await?;
+                if let Some(pending) = pending {
+                    pending.commit();
+                }
                 self.apply_generation = self.apply_generation.wrapping_add(1);
                 self.tracker.mark_observed(Some(remote_id));
                 tracing::info!(
@@ -507,13 +511,17 @@ impl ClipboardSession {
             outcome.activity = true;
             return Ok(outcome);
         }
-        // Record phone origin before writing to the system clipboard so a
-        // concurrent PC session observing the Wayland change immediately
-        // withholds it instead of racing the write completion.
-        if let Some(origin) = self.policy.phone_origin_to_record() {
-            origin.record(remote_id);
-        }
+        // Protect the incoming ID before writing to the system clipboard while
+        // keeping any previously applied phone content protected until this
+        // write succeeds.
+        let pending = self
+            .policy
+            .phone_origin_to_record()
+            .map(|origin| origin.begin_write(remote_id));
         self.clipboard.write_text(remote_text).await?;
+        if let Some(pending) = pending {
+            pending.commit();
+        }
         self.apply_generation = self.apply_generation.wrapping_add(1);
         self.tracker.mark_observed(Some(remote_id));
         tracing::info!("updated Linux clipboard from peer");

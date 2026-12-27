@@ -15,21 +15,66 @@ use tokio::sync::watch;
 
 use crate::AbortOnDropTask;
 
-/// The content a phone most recently wrote to the local clipboard.
+#[derive(Default)]
+struct PhoneOriginState {
+    applied: Option<ClipboardContentId>,
+    pending: Vec<ClipboardContentId>,
+}
+
+/// The content a phone most recently wrote (or is currently writing) to the
+/// local clipboard, so PC sessions withhold it even across overlapping or
+/// failed writes.
 #[derive(Clone, Default)]
-pub(crate) struct PhoneOrigin(Arc<Mutex<Option<ClipboardContentId>>>);
+pub(crate) struct PhoneOrigin(Arc<Mutex<PhoneOriginState>>);
+
+/// RAII guard for an in-flight phone clipboard write.
+///
+/// Calling [`PendingPhoneWrite::commit`] promotes the content to `applied`
+/// after the Wayland write succeeds. Dropping without committing removes the
+/// pending entry while keeping the previously applied phone content protected.
+pub(crate) struct PendingPhoneWrite {
+    origin: PhoneOrigin,
+    id: ClipboardContentId,
+    committed: bool,
+}
+
+impl PendingPhoneWrite {
+    pub fn commit(mut self) {
+        self.committed = true;
+        let mut state = self.origin.0.lock().unwrap_or_else(|p| p.into_inner());
+        state.applied = Some(self.id);
+        if let Some(pos) = state.pending.iter().position(|entry| entry == &self.id) {
+            state.pending.swap_remove(pos);
+        }
+    }
+}
+
+impl Drop for PendingPhoneWrite {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut state = self.origin.0.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pos) = state.pending.iter().position(|entry| entry == &self.id) {
+                state.pending.swap_remove(pos);
+            }
+        }
+    }
+}
 
 impl PhoneOrigin {
-    pub fn record(&self, id: ClipboardContentId) {
-        *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(id);
+    /// Marks `id` as pending before writing to the system clipboard.
+    pub fn begin_write(&self, id: ClipboardContentId) -> PendingPhoneWrite {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        state.pending.push(id);
+        PendingPhoneWrite {
+            origin: self.clone(),
+            id,
+            committed: false,
+        }
     }
 
     pub fn is_from_phone(&self, id: &ClipboardContentId) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .as_ref()
-            == Some(id)
+        let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        state.applied.as_ref() == Some(id) || state.pending.contains(id)
     }
 }
 
@@ -182,12 +227,39 @@ mod tests {
         let pc = hub.subscribe().resubscribe();
         let copied = ClipboardContentId::Text([7; 32]);
 
-        phone.phone_origin().record(copied);
+        phone.phone_origin().begin_write(copied).commit();
 
         assert!(pc.phone_origin().is_from_phone(&copied));
         assert!(
             !pc.phone_origin()
                 .is_from_phone(&ClipboardContentId::Text([8; 32]))
         );
+    }
+
+    #[test]
+    fn pending_write_protects_both_previous_and_incoming_and_survives_failure() {
+        let origin = PhoneOrigin::default();
+        let first = ClipboardContentId::Text([1; 32]);
+        let second = ClipboardContentId::Text([2; 32]);
+
+        origin.begin_write(first).commit();
+        assert!(origin.is_from_phone(&first));
+
+        // While a second write is in flight, both the previous and pending IDs
+        // are protected from concurrent PC reads.
+        let pending = origin.begin_write(second);
+        assert!(origin.is_from_phone(&first));
+        assert!(origin.is_from_phone(&second));
+
+        // Dropping the pending guard (e.g., failed Wayland write) removes
+        // `second` while keeping `first` protected.
+        drop(pending);
+        assert!(origin.is_from_phone(&first));
+        assert!(!origin.is_from_phone(&second));
+
+        // Committing a later write promotes it to `applied`.
+        origin.begin_write(second).commit();
+        assert!(!origin.is_from_phone(&first));
+        assert!(origin.is_from_phone(&second));
     }
 }
