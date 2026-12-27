@@ -336,6 +336,7 @@ pub async fn send_files_to_phone(
         .request(Request::SendFilesToPhone { fingerprint, paths })
         .await?
     {
+        Reply::TransferQueued { message, .. } => Ok(Some(message)),
         Reply::Message { text } => Ok(Some(text)),
         other => Err(unexpected(other)),
     }

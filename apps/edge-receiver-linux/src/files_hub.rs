@@ -19,6 +19,7 @@ use edge_files::{
     sender::{OutgoingFile, Sender, Source},
 };
 use edge_protocol::{FilesMode, ManifestEntry};
+use tokio::sync::watch;
 
 /// Recent transfers kept for `transfers`.
 const KEPT: usize = 50;
@@ -78,12 +79,6 @@ pub(crate) struct TransferView {
     pub total_bytes: u64,
 }
 
-impl TransferView {
-    pub fn short_id(&self) -> String {
-        hex::encode(&self.id[..4])
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct FilesHub {
     inner: Arc<Inner>,
@@ -102,10 +97,12 @@ struct Inner {
     outgoing: Mutex<HashMap<String, VecDeque<Sender>>>,
     transfers: Mutex<BTreeMap<[u8; 16], (u64, TransferView)>>,
     clock: Mutex<u64>,
+    watch: watch::Sender<Vec<TransferView>>,
 }
 
 impl FilesHub {
     pub fn new(settings: FilesSettings) -> Self {
+        let (watch, _) = watch::channel(Vec::new());
         Self {
             inner: Arc::new(Inner {
                 auto_accept: AtomicBool::new(settings.mode == FilesMode::AutoAccept),
@@ -114,8 +111,14 @@ impl FilesHub {
                 outgoing: Mutex::default(),
                 transfers: Mutex::default(),
                 clock: Mutex::new(0),
+                watch,
             }),
         }
+    }
+
+    /// Subscribes to the recent transfer list, updated on every change.
+    pub fn subscribe(&self) -> watch::Receiver<Vec<TransferView>> {
+        self.inner.watch.subscribe()
     }
 
     pub fn settings(&self) -> &FilesSettings {
@@ -219,18 +222,22 @@ impl FilesHub {
     }
 
     pub fn update(&self, view: TransferView) {
-        let mut clock = self.inner.clock.lock().expect("clock");
-        *clock += 1;
-        let mut transfers = self.inner.transfers.lock().expect("transfers");
-        transfers.insert(view.id, (*clock, view));
-        while transfers.len() > KEPT {
-            let oldest = transfers
-                .iter()
-                .min_by_key(|(_, (when, _))| *when)
-                .map(|(id, _)| *id)
-                .expect("not empty");
-            transfers.remove(&oldest);
-        }
+        let list = {
+            let mut clock = self.inner.clock.lock().expect("clock");
+            *clock += 1;
+            let mut transfers = self.inner.transfers.lock().expect("transfers");
+            transfers.insert(view.id, (*clock, view));
+            while transfers.len() > KEPT {
+                let oldest = transfers
+                    .iter()
+                    .min_by_key(|(_, (when, _))| *when)
+                    .map(|(id, _)| *id)
+                    .expect("not empty");
+                transfers.remove(&oldest);
+            }
+            sorted_transfers(&transfers)
+        };
+        let _ = self.inner.watch.send(list);
     }
 
     /// Changes one transfer's view in place.
@@ -251,9 +258,7 @@ impl FilesHub {
     /// Recent transfers, newest first.
     pub fn list(&self) -> Vec<TransferView> {
         let transfers = self.inner.transfers.lock().expect("transfers");
-        let mut list: Vec<(u64, TransferView)> = transfers.values().cloned().collect();
-        list.sort_by_key(|(when, _)| std::cmp::Reverse(*when));
-        list.into_iter().map(|(_, view)| view).collect()
+        sorted_transfers(&transfers)
     }
 
     /// The transfer whose id starts with `prefix` (hex).
@@ -266,6 +271,12 @@ impl FilesHub {
             .collect();
         (matches.len() == 1).then(|| matches[0].clone())
     }
+}
+
+fn sorted_transfers(transfers: &BTreeMap<[u8; 16], (u64, TransferView)>) -> Vec<TransferView> {
+    let mut list: Vec<(u64, TransferView)> = transfers.values().cloned().collect();
+    list.sort_by_key(|(when, _)| std::cmp::Reverse(*when));
+    list.into_iter().map(|(_, view)| view).collect()
 }
 
 pub(crate) fn unix_ms() -> u64 {
@@ -390,4 +401,53 @@ pub(crate) async fn notify(summary: &str, body: &str) {
             ),
         )
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn subscribe_pushes_updates_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = FilesHub::new(FilesSettings::from_config(
+            &FilesConfig::default(),
+            "Lua",
+            dir.path(),
+        ));
+        let mut rx = hub.subscribe();
+        assert!(rx.borrow().is_empty());
+
+        hub.update(TransferView {
+            id: [1; 16],
+            phone: "aa:bb".into(),
+            phone_name: "Pixel".into(),
+            incoming: true,
+            state: "receiving".into(),
+            files: vec!["a.jpg".into()],
+            sizes: vec![10],
+            duplicates: 0,
+            done_bytes: 5,
+            total_bytes: 10,
+        });
+        rx.changed().await.unwrap();
+        assert_eq!(rx.borrow().len(), 1);
+        assert_eq!(rx.borrow()[0].id, [1; 16]);
+
+        hub.update(TransferView {
+            id: [2; 16],
+            phone: "aa:bb".into(),
+            phone_name: "Pixel".into(),
+            incoming: false,
+            state: "sending".into(),
+            files: vec!["b.jpg".into()],
+            sizes: vec![20],
+            duplicates: 0,
+            done_bytes: 0,
+            total_bytes: 20,
+        });
+        rx.changed().await.unwrap();
+        assert_eq!(rx.borrow().len(), 2);
+        assert_eq!(rx.borrow()[0].id, [2; 16]);
+    }
 }

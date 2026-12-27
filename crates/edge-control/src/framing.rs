@@ -64,6 +64,14 @@ pub fn preamble(version: u32) -> [u8; 8] {
     bytes
 }
 
+/// Checks the eight-byte preamble and returns the client's protocol version.
+pub fn parse_preamble(bytes: [u8; 8]) -> Result<u32, FrameError> {
+    if bytes[..4] != PREAMBLE {
+        return Err(FrameError::BadPreamble);
+    }
+    Ok(u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]))
+}
+
 /// Checks the seven bytes after a leading NUL and returns the client's
 /// protocol version.
 pub fn parse_preamble_rest(rest: [u8; 7]) -> Result<u32, FrameError> {
@@ -176,14 +184,18 @@ mod tests {
     fn preambles_carry_the_version() {
         let bytes = preamble(PROTOCOL_VERSION);
         assert_eq!(bytes[0], 0);
+        assert_eq!(parse_preamble(bytes).unwrap(), PROTOCOL_VERSION);
         let rest: [u8; 7] = bytes[1..].try_into().unwrap();
         assert_eq!(parse_preamble_rest(rest).unwrap(), PROTOCOL_VERSION);
         assert!(supports(PROTOCOL_VERSION));
         assert!(!supports(PROTOCOL_VERSION + 1));
-        let mut bad = rest;
+        let mut bad = bytes;
         bad[0] = b'X';
+        assert!(matches!(parse_preamble(bad), Err(FrameError::BadPreamble)));
+        let mut bad_rest = rest;
+        bad_rest[0] = b'X';
         assert!(matches!(
-            parse_preamble_rest(bad),
+            parse_preamble_rest(bad_rest),
             Err(FrameError::BadPreamble)
         ));
     }

@@ -114,8 +114,10 @@ mod phone_remote_video;
 mod phone_remote_view;
 mod phone_window_focus;
 mod portal;
+mod receiver_hub;
+mod systemd;
 mod tray;
-use tray::{ControllerChoice, ReceiverTrayHandle, TrayCommand};
+use receiver_hub::{AudioChoice, ControllerChoice, HubConfig, ReceiverCommand, ReceiverHub};
 
 #[derive(Debug, Parser)]
 #[command(version, about = "Linux edge-kvm node")]
@@ -275,7 +277,10 @@ async fn run_main(receiver_log: PathBuf) -> Result<()> {
     }
 
     if args.add_phone {
-        let link = Arc::new(control_link::ControlLink::new(receiver_log.clone()));
+        let link = Arc::new(control_link::ControlLink::new(
+            receiver_log.clone(),
+            tokio::runtime::Handle::current(),
+        ));
         tokio::task::spawn_blocking(move || run_phone_pairing_window(link))
             .await
             .context("phone pairing window task failed")??;
@@ -284,10 +289,10 @@ async fn run_main(receiver_log: PathBuf) -> Result<()> {
 
     if args.settings {
         let restart_config_path = config_path.clone();
-        let link = Some(
-            Arc::new(control_link::ControlLink::new(receiver_log.clone()))
-                as Arc<dyn edge_ui::NodeLink>,
-        );
+        let link = Some(Arc::new(control_link::ControlLink::new(
+            receiver_log.clone(),
+            tokio::runtime::Handle::current(),
+        )) as Arc<dyn edge_ui::NodeLink>);
         let settings_input = SettingsUiInput {
             role: config.preferred_role,
             connector_only: false,
@@ -814,8 +819,8 @@ async fn run_linux_controller_session(
     connection: LinuxPeerConnection,
     config: &AppConfig,
     config_path: &Path,
-    tray: Option<&ReceiverTrayHandle>,
-    tray_commands: &mut Option<mpsc::UnboundedReceiver<TrayCommand>>,
+    hub: &ReceiverHub,
+    commands: &mut mpsc::UnboundedReceiver<ReceiverCommand>,
     connector_pause: &AtomicBool,
     log_path: &Path,
     clipboard_changes: Option<ClipboardChanges>,
@@ -943,23 +948,19 @@ async fn run_linux_controller_session(
     let (audio_start_tx, mut audio_start_rx) = mpsc::unbounded_channel::<AudioStartResult>();
     let mut audio_start_task: Option<AbortOnDropTask> = None;
     let mut audio_start_generation = 0_u64;
-    if let Some(tray) = tray {
-        tray.input_forwarding(input_forwarding_enabled).await;
-        tray.audio_route(
-            linux_audio_choice(&audio_source, &local_fingerprint, &peer_fingerprint),
-            peer_supports_audio_playback && peer_supports_audio_route,
-            peer_supports_audio_capture,
-        )
-        .await;
-        tray.session_paused(session_paused).await;
-        tray.role_assignment(
-            local_name.clone(),
-            peer_name.clone(),
-            local_is_controller,
-            role_switch_available && !session_paused,
-        )
-        .await;
-    }
+    hub.input_forwarding(input_forwarding_enabled);
+    hub.audio_route(
+        linux_audio_choice(&audio_source, &local_fingerprint, &peer_fingerprint),
+        peer_supports_audio_playback && peer_supports_audio_route,
+        peer_supports_audio_capture,
+    );
+    hub.session_paused(session_paused);
+    hub.role_assignment(
+        local_name.clone(),
+        peer_name.clone(),
+        local_is_controller,
+        role_switch_available && !session_paused,
+    );
 
     let (reader, mut writer) = SecureFrameSession::new(session).split();
     if let Some(error) = initial_capture_failure {
@@ -968,7 +969,7 @@ async fn run_linux_controller_session(
                 &mut writer,
                 &peer_fingerprint,
                 &peer_name,
-                tray,
+                hub,
                 log_path,
                 error,
             )
@@ -978,9 +979,7 @@ async fn run_linux_controller_session(
                 format!("Linux input capture unavailable ({error}); keeping the session connected");
             tracing::warn!(%message);
             append_portable_log(log_path, &message);
-            if let Some(tray) = tray {
-                tray.role_failure(message).await;
-            }
+            hub.role_failure(message);
         }
     }
     send_linux_audio_route(
@@ -1014,10 +1013,8 @@ async fn run_linux_controller_session(
 
     let outcome: Result<ControllerSessionExit> = async {
         loop {
-            if let Some(tray) = tray {
-                tray.input_activity(input_forwarding_enabled && !session_paused &&
-                    if local_is_controller { input_active } else { input_epoch.accepts_input() }).await;
-            }
+            hub.input_activity(input_forwarding_enabled && !session_paused &&
+                if local_is_controller { input_active } else { input_epoch.accepts_input() });
             if !session_paused && writer.bulk_is_due() && clipboard_sync.outgoing.is_some() {
                 clipboard_sync.send_next_image_frame(&mut writer).await?;
                 continue;
@@ -1056,9 +1053,7 @@ async fn run_linux_controller_session(
                             )
                             .await?;
                         }
-                        if let Some(tray) = tray {
-                            tray.role_failure("Role switch timed out".to_string()).await;
-                        }
+                        hub.role_failure("Role switch timed out".to_string());
                     }
                     match peer_liveness.poll(tokio::time::Instant::now(), input_active) {
                         Some(LivenessEvent::SoftInputTimeout) => {
@@ -1168,9 +1163,7 @@ async fn run_linux_controller_session(
                                 &Frame::input(role_epoch, event),
                             )
                             .await?;
-                            if let Some(tray) = tray {
-                                tray.input_event();
-                            }
+                            hub.input_event();
                         }
                         Some(CaptureEvent::Deactivated) => {
                             input_active = false;
@@ -1205,9 +1198,7 @@ async fn run_linux_controller_session(
                                     &Frame::Role(RoleEvent::Abort(abort)),
                                 )
                                 .await?;
-                                if let Some(tray) = tray {
-                                    tray.role_switching(false).await;
-                                }
+                                hub.role_switching(false);
                             }
                             if local_is_controller
                                 && input_forwarding_enabled
@@ -1240,16 +1231,15 @@ async fn run_linux_controller_session(
                                     &mut writer,
                                     &peer_fingerprint,
                                     &peer_name,
-                                    tray,
+                                    hub,
                                     log_path,
                                     error,
                                 )
                                 .await?;
-                            } else if let Some(tray) = tray {
-                                tray.role_failure(format!(
+                            } else {
+                                hub.role_failure(format!(
                                     "Linux capture backend failed: {error}"
-                                ))
-                                .await;
+                                ));
                             }
                         }
                         None if capture.is_some() => {
@@ -1265,13 +1255,13 @@ async fn run_linux_controller_session(
                                     &mut writer,
                                     &peer_fingerprint,
                                     &peer_name,
-                                    tray,
+                                    hub,
                                     log_path,
                                     error,
                                 )
                                 .await?;
-                            } else if let Some(tray) = tray {
-                                tray.role_failure(format!("Linux {error}")).await;
+                            } else {
+                                hub.role_failure(format!("Linux {error}"));
                             }
                         }
                         None => {}
@@ -1308,20 +1298,21 @@ async fn run_linux_controller_session(
                         }
                     }
                 }
-                command = recv_tray_command(tray_commands) => {
+                command = commands.recv() => {
                     match command {
-                        TrayCommandEvent::Command(TrayCommand::OpenSettings) => {
+                        Some(ReceiverCommand::OpenSettings) => {
                             open_receiver_settings(config_path, log_path);
                         }
-                        TrayCommandEvent::Command(TrayCommand::AddPhone) => {
+                        Some(ReceiverCommand::AddPhone) => {
                             open_phone_pairing(config_path, log_path);
                         }
-                        TrayCommandEvent::Command(TrayCommand::ToggleInputForwarding) => {
+                        Some(ReceiverCommand::SetInputForwarding(enabled)) => {
                             if !session_paused
                                 && !coordinator.is_transitioning()
                                 && coordinator.state().controller_fingerprint.is_some()
+                                && input_forwarding_enabled != enabled
                             {
-                                input_forwarding_enabled = !input_forwarding_enabled;
+                                input_forwarding_enabled = enabled;
                                 input_active = false;
                                 if local_is_controller {
                                     if input_forwarding_enabled {
@@ -1341,9 +1332,7 @@ async fn run_linux_controller_session(
                                             append_portable_log(log_path, format!(
                                                 "capture disable failed without disconnecting the peer session: {error:#}"
                                             ));
-                                            if let Some(tray) = tray {
-                                                tray.role_failure(error.to_string()).await;
-                                            }
+                                            hub.role_failure(error.to_string());
                                         }
                                     }
                                 } else if !input_forwarding_enabled {
@@ -1359,12 +1348,10 @@ async fn run_linux_controller_session(
                                     ),
                                 )
                                 .await?;
-                                if let Some(tray) = tray {
-                                    tray.input_forwarding(input_forwarding_enabled).await;
-                                }
+                                hub.input_forwarding(input_forwarding_enabled);
                             }
                         }
-                        TrayCommandEvent::Command(TrayCommand::SetController(choice)) => {
+                        Some(ReceiverCommand::SetController(choice)) => {
                             let requested = match choice {
                                 ControllerChoice::Local => local_fingerprint.as_str(),
                                 ControllerChoice::Peer => peer_fingerprint.as_str(),
@@ -1391,16 +1378,14 @@ async fn run_linux_controller_session(
                                     .as_ref()
                                     .map(|_| tokio::time::Instant::now() + Duration::from_secs(5));
                                 input_active = false;
-                                if let Some(tray) = tray {
-                                    tray.role_switching(pending_readiness.is_some()).await;
-                                }
+                                hub.role_switching(pending_readiness.is_some());
                             }
                         }
-                        TrayCommandEvent::Command(TrayCommand::SetAudio(choice)) => {
+                        Some(ReceiverCommand::SetAudio(choice)) => {
                             let requested_source = match choice {
-                                tray::AudioChoice::Off => None,
-                                tray::AudioChoice::Local if peer_supports_audio_playback && peer_supports_audio_route => Some(local_fingerprint.clone()),
-                                tray::AudioChoice::Peer if peer_supports_audio_capture => Some(peer_fingerprint.clone()),
+                                AudioChoice::Off => None,
+                                AudioChoice::Local if peer_supports_audio_playback && peer_supports_audio_route => Some(local_fingerprint.clone()),
+                                AudioChoice::Peer if peer_supports_audio_capture => Some(peer_fingerprint.clone()),
                                 _ => {
                                     tracing::warn!(?choice, "requested audio direction is unavailable");
                                     continue;
@@ -1427,15 +1412,13 @@ async fn run_linux_controller_session(
                             if audio_source.as_deref() == Some(local_fingerprint.as_str()) && !session_paused {
                                 send_linux_audio_offer(&mut writer, &audio_socket).await?;
                             }
-                            if let Some(tray) = tray {
-                                tray.audio_route(
-                                    choice,
-                                    peer_supports_audio_playback && peer_supports_audio_route,
-                                    peer_supports_audio_capture,
-                                ).await;
-                            }
+                            hub.audio_route(
+                                choice,
+                                peer_supports_audio_playback && peer_supports_audio_route,
+                                peer_supports_audio_capture,
+                            );
                         }
-                        TrayCommandEvent::Command(TrayCommand::Disconnect) => {
+                        Some(ReceiverCommand::Disconnect) => {
                             if !coordinator.is_transitioning() {
                                 coordinator.set_paused(true)?;
                                 session_paused = true;
@@ -1460,19 +1443,16 @@ async fn run_linux_controller_session(
                                     &Frame::Role(RoleEvent::SetPaused { paused: true }),
                                 )
                                 .await?;
-                                if let Some(tray) = tray {
-                                    tray.session_paused(true).await;
-                                    tray.role_assignment(
-                                        local_name.clone(),
-                                        peer_name.clone(),
-                                        local_is_controller,
-                                        false,
-                                    )
-                                    .await;
-                                }
+                                hub.session_paused(true);
+                                hub.role_assignment(
+                                    local_name.clone(),
+                                    peer_name.clone(),
+                                    local_is_controller,
+                                    false,
+                                );
                             }
                         }
-                        TrayCommandEvent::Command(TrayCommand::Reconnect) => {
+                        Some(ReceiverCommand::Reconnect) => {
                             coordinator.set_paused(false)?;
                             session_paused = false;
                             connector_pause.store(false, Ordering::Release);
@@ -1499,24 +1479,18 @@ async fn run_linux_controller_session(
                                 )
                                 .await?;
                             }
-                            if let Some(tray) = tray {
-                                tray.session_paused(false).await;
-                                tray.role_assignment(
-                                    local_name.clone(),
-                                    peer_name.clone(),
-                                    local_is_controller,
-                                    role_switch_available,
-                                )
-                                .await;
-                            }
+                            hub.session_paused(false);
+                            hub.role_assignment(
+                                local_name.clone(),
+                                peer_name.clone(),
+                                local_is_controller,
+                                role_switch_available,
+                            );
                         }
-                        TrayCommandEvent::Command(TrayCommand::Quit) => {
+                        Some(ReceiverCommand::Quit) => {
                             break Ok(ControllerSessionExit::QuitRequested);
                         }
-                        TrayCommandEvent::Command(
-                            TrayCommand::ArmPairing,
-                        )
-                        | TrayCommandEvent::Closed => {}
+                        Some(ReceiverCommand::ArmPairing) | None => {}
                     }
                 }
                 event = recv_clipboard_change(&mut clipboard_watcher) => {
@@ -1556,9 +1530,7 @@ async fn run_linux_controller_session(
                     };
                     match offered {
                         Ok(true) => {
-                            if let Some(tray) = tray {
-                                tray.clipboard_event();
-                            }
+                            hub.clipboard_event();
                         }
                         Ok(false) => {}
                         Err(error) => {
@@ -1612,16 +1584,13 @@ async fn run_linux_controller_session(
                             if let Some(echo) = heartbeat_ping.incoming(&heartbeat, std::time::Instant::now()) {
                                 write_secure_frame_writer(&mut writer, &Frame::Heartbeat(echo)).await?;
                             }
-                            if let Some(tray) = tray {
-                                tray.peer_round_trip(heartbeat_ping.round_trip());
-                            }
+                            hub.peer_round_trip(heartbeat_ping.round_trip());
                         }
                         Frame::Clipboard(event) => {
                             if !session_paused
                                 && clipboard_sync.handle_event(config, &mut writer, event).await?
-                                && let Some(tray) = tray
                             {
-                                tray.clipboard_event();
+                                hub.clipboard_event();
                             }
                         }
                         Frame::Input(input)
@@ -1646,9 +1615,7 @@ async fn run_linux_controller_session(
                             if is_motion {
                                 return_watcher.note_motion();
                             }
-                            if let Some(tray) = tray {
-                                tray.input_event();
-                            }
+                            hub.input_event();
                         }
                         Frame::Input(input) => {
                             tracing::trace!(
@@ -1718,18 +1685,14 @@ async fn run_linux_controller_session(
                                                 append_portable_log(log_path, format!(
                                                     "peer-requested capture disable failed without disconnecting: {error:#}"
                                                 ));
-                                                if let Some(tray) = tray {
-                                                    tray.role_failure(error.to_string()).await;
-                                                }
+                                                hub.role_failure(error.to_string());
                                             }
                                         }
                                     } else if !enabled {
                                         input_epoch.suspend();
                                         injector.all_keys_up().await.ok();
                                     }
-                                    if let Some(tray) = tray {
-                                        tray.input_forwarding(enabled).await;
-                                    }
+                                    hub.input_forwarding(enabled);
                                 }
                                 _ => {}
                             }
@@ -1765,9 +1728,7 @@ async fn run_linux_controller_session(
                                     .as_ref()
                                     .map(|_| tokio::time::Instant::now() + Duration::from_secs(5));
                                 input_active = false;
-                                if let Some(tray) = tray {
-                                    tray.role_switching(pending_readiness.is_some()).await;
-                                }
+                                hub.role_switching(pending_readiness.is_some());
                             }
                         }
                         Frame::Role(RoleEvent::Ready {
@@ -1836,15 +1797,12 @@ async fn run_linux_controller_session(
                                         )
                                         .await?;
                                     }
-                                    if let Some(tray) = tray {
-                                        tray.role_assignment(
-                                            local_name.clone(),
-                                            peer_name.clone(),
-                                            local_is_controller,
-                                            role_switch_available && !session_paused,
-                                        )
-                                        .await;
-                                    }
+                                    hub.role_assignment(
+                                        local_name.clone(),
+                                        peer_name.clone(),
+                                        local_is_controller,
+                                        role_switch_available && !session_paused,
+                                    );
                                 }
                                 RoleDecision::Abort(abort) => {
                                     write_secure_frame_writer(
@@ -1862,11 +1820,9 @@ async fn run_linux_controller_session(
                                         )
                                         .await?;
                                     }
-                                    if let Some(tray) = tray {
-                                        tray.role_switching(false).await;
-                                        if let Some(detail) = abort.failure_detail {
-                                            tray.role_failure(detail).await;
-                                        }
+                                    hub.role_switching(false);
+                                    if let Some(detail) = abort.failure_detail {
+                                        hub.role_failure(detail);
                                     }
                                 }
                             }
@@ -1955,16 +1911,13 @@ async fn run_linux_controller_session(
                                     send_linux_audio_offer(&mut writer, &audio_socket).await?;
                                 }
                             }
-                            if let Some(tray) = tray {
-                                tray.session_paused(paused).await;
-                                tray.role_assignment(
-                                    local_name.clone(),
-                                    peer_name.clone(),
-                                    local_is_controller,
-                                    role_switch_available && !paused,
-                                )
-                                .await;
-                            }
+                            hub.session_paused(paused);
+                            hub.role_assignment(
+                                local_name.clone(),
+                                peer_name.clone(),
+                                local_is_controller,
+                                role_switch_available && !paused,
+                            );
                         }
                         Frame::Audio(AudioControl::RequestRoute { source_fingerprint }) => {
                             let valid = source_fingerprint.as_deref().is_none_or(|source| {
@@ -1993,13 +1946,11 @@ async fn run_linux_controller_session(
                                 if audio_source.as_deref() == Some(local_fingerprint.as_str()) && !session_paused {
                                     send_linux_audio_offer(&mut writer, &audio_socket).await?;
                                 }
-                                if let Some(tray) = tray {
-                                    tray.audio_route(
-                                        linux_audio_choice(&audio_source, &local_fingerprint, &peer_fingerprint),
-                                        peer_supports_audio_playback && peer_supports_audio_route,
-                                        peer_supports_audio_capture,
-                                    ).await;
-                                }
+                                hub.audio_route(
+                                    linux_audio_choice(&audio_source, &local_fingerprint, &peer_fingerprint),
+                                    peer_supports_audio_playback && peer_supports_audio_route,
+                                    peer_supports_audio_capture,
+                                );
                             } else {
                                 send_linux_audio_route(
                                     &mut writer,
@@ -2132,13 +2083,11 @@ async fn run_linux_controller_session(
                                 &audio_source,
                                 &peer_fingerprint,
                             ).await?;
-                            if let Some(tray) = tray {
-                                tray.audio_route(
-                                    linux_audio_choice(&audio_source, &local_fingerprint, &peer_fingerprint),
-                                    peer_supports_audio_playback && peer_supports_audio_route,
-                                    peer_supports_audio_capture,
-                                ).await;
-                            }
+                            hub.audio_route(
+                                linux_audio_choice(&audio_source, &local_fingerprint, &peer_fingerprint),
+                                peer_supports_audio_playback && peer_supports_audio_route,
+                                peer_supports_audio_capture,
+                            );
                         }
                         Frame::Audio(
                             AudioControl::SetRoute { .. }
@@ -2146,9 +2095,6 @@ async fn run_linux_controller_session(
                         ) => {}
                         Frame::Hello(_) | Frame::Pairing(_) | Frame::Phone(_) | Frame::Notification(_) => {}
                     }
-                }
-                _ = clipboard_send.tick(), if !session_paused && clipboard_sync.outgoing.is_some() => {
-                    clipboard_sync.send_next_image_frame(&mut writer).await?;
                 }
             }
         }
@@ -2293,11 +2239,11 @@ fn linux_audio_choice(
     source: &Option<String>,
     local_fingerprint: &str,
     peer_fingerprint: &str,
-) -> tray::AudioChoice {
+) -> AudioChoice {
     match source.as_deref() {
-        Some(source) if source == local_fingerprint => tray::AudioChoice::Local,
-        Some(source) if source == peer_fingerprint => tray::AudioChoice::Peer,
-        _ => tray::AudioChoice::Off,
+        Some(source) if source == local_fingerprint => AudioChoice::Local,
+        Some(source) if source == peer_fingerprint => AudioChoice::Peer,
+        _ => AudioChoice::Off,
     }
 }
 
@@ -2350,7 +2296,7 @@ async fn request_connector_control_after_capture_failure(
     writer: &mut ScheduledNoiseWriter,
     connector_fingerprint: &str,
     connector_name: &str,
-    tray: Option<&ReceiverTrayHandle>,
+    hub: &ReceiverHub,
     log_path: &Path,
     detail: impl std::fmt::Display,
 ) -> Result<()> {
@@ -2366,9 +2312,7 @@ async fn request_connector_control_after_capture_failure(
         }),
     )
     .await?;
-    if let Some(tray) = tray {
-        tray.role_failure(message).await;
-    }
+    hub.role_failure(message);
     Ok(())
 }
 
@@ -2485,32 +2429,30 @@ async fn run_node(
     // computer it has an address for.
     let dial_endpoint = (!config.peer.host.trim().is_empty())
         .then(|| format!("{}:{}", config.peer.host.trim(), config.peer.port));
-    let (tray, mut tray_commands) = if enable_tray {
-        match ReceiverTrayHandle::spawn(
-            match &dial_endpoint {
-                Some(endpoint) => format!("Listen: {listen} · dial: {endpoint}"),
-                None => format!("Listen: {listen}"),
-            },
-            backend.label().to_string(),
-            initial_pairing_armed,
-        )
-        .await
-        {
-            Ok((tray, commands)) => {
-                tray.listening().await;
-                (Some(tray), Some(commands))
-            }
+    let (hub, mut commands) = ReceiverHub::new(HubConfig {
+        transport: match &dial_endpoint {
+            Some(endpoint) => format!("Listen: {listen} · dial: {endpoint}"),
+            None => format!("Listen: {listen}"),
+        },
+        backend: backend.label().to_string(),
+        pairing_armed: initial_pairing_armed,
+        notifications_enabled: false,
+    });
+    hub.listening();
+    let tray = if enable_tray {
+        match tray::TrayAdapter::spawn(hub.clone()).await {
+            Ok(tray) => Some(tray),
             Err(err) => {
                 tracing::warn!(%err, "failed to start tray status item");
                 append_portable_log(
                     &log_path,
                     format!("failed to start tray status item: {err:#}"),
                 );
-                (None, None)
+                None
             }
         }
     } else {
-        (None, None)
+        None
     };
 
     tracing::info!(
@@ -2550,6 +2492,7 @@ async fn run_node(
         }
     };
     let notification_hub = notification_service.as_ref().map(|service| &service.hub);
+    hub.set_notifications_enabled(notification_hub.is_some());
     let pins_path = state_dir.join("pins.toml");
     let connected_notification_peer = Arc::new(std::sync::Mutex::new(None));
     let (mut phones, _control) = start_phone_sessions(
@@ -2557,7 +2500,8 @@ async fn run_node(
         &identity,
         listen_addr,
         clipboard_hub.as_ref(),
-        tray.as_ref(),
+        &hub,
+        &pins,
         &log_path,
         notification_setup::NotificationControl {
             identity: identity.fingerprint(),
@@ -2584,9 +2528,7 @@ async fn run_node(
     if dial_endpoint.is_some() && paired_computer_keys(&pins, &config).is_empty() && !pairing_armed
     {
         pairing_armed = true;
-        if let Some(tray) = &tray {
-            tray.pairing_armed(true).await;
-        }
+        hub.pairing_armed(true);
     }
     let connector_pause = AtomicBool::new(false);
     let mut dial_at = dial_endpoint.as_ref().map(|_| {
@@ -2634,63 +2576,57 @@ async fn run_node(
             peer
         } else {
             tokio::select! {
-                command = recv_tray_command(&mut tray_commands) => {
+                command = commands.recv() => {
                     match command {
-                        TrayCommandEvent::Command(TrayCommand::OpenSettings) => {
+                        Some(ReceiverCommand::OpenSettings) => {
                             open_receiver_settings(&config_path, &log_path);
                         }
-                        TrayCommandEvent::Command(TrayCommand::AddPhone) => {
+                        Some(ReceiverCommand::AddPhone) => {
                             open_phone_pairing(&config_path, &log_path);
                         }
-                        TrayCommandEvent::Command(TrayCommand::ArmPairing) => {
+                        Some(ReceiverCommand::ArmPairing) => {
                             pairing_armed = true;
                             dial_blocked = false;
                             dial_at = dial_endpoint.as_ref().map(|_| time::Instant::now());
-                            if let Some(tray) = &tray {
-                                tray.pairing_armed(true).await;
-                                tray.listening().await;
-                            }
+                            hub.pairing_armed(true);
+                            hub.listening();
                             tracing::info!("pairing armed from tray");
                             append_portable_log(
                                 &log_path,
                                 "pairing armed; waiting for confirmation on both computers",
                             );
                         }
-                        TrayCommandEvent::Command(TrayCommand::Quit) => {
+                        Some(ReceiverCommand::Quit) => {
                             tracing::info!("quit requested from tray");
                             append_portable_log(&log_path, "quit requested from tray");
                             break;
                         }
-                        TrayCommandEvent::Command(TrayCommand::Disconnect) => {
+                        Some(ReceiverCommand::Disconnect) => {
                             connection_enabled = false;
                             dialing = None;
                             dial_at = None;
-                            if let Some(tray) = &tray {
-                                tray.disconnected_by_user().await;
-                            }
+                            hub.disconnected_by_user();
                         }
-                        TrayCommandEvent::Command(TrayCommand::Reconnect) => {
+                        Some(ReceiverCommand::Reconnect) => {
                             connection_enabled = true;
                             dial_blocked = false;
                             dial_at = dial_endpoint.as_ref().map(|_| time::Instant::now());
-                            if let Some(tray) = &tray {
-                                tray.listening().await;
-                            }
+                            hub.listening();
                             tracing::info!("reconnect requested from tray");
                             append_portable_log(&log_path, "reconnect requested from tray");
                         }
-                        TrayCommandEvent::Command(TrayCommand::SetAudio(_)) => {
+                        Some(ReceiverCommand::SetAudio(_)) => {
                             tracing::info!("audio route ignored while no peer is connected");
                         }
-                        TrayCommandEvent::Command(TrayCommand::ToggleInputForwarding) => {
+                        Some(ReceiverCommand::SetInputForwarding(_)) => {
                             tracing::info!(
                                 "input forwarding toggle ignored while no controller is connected"
                             );
                         }
-                        TrayCommandEvent::Command(TrayCommand::SetController(_)) => {
+                        Some(ReceiverCommand::SetController(_)) => {
                             tracing::info!("role selection ignored while no peer is connected");
                         }
-                        TrayCommandEvent::Closed => {
+                        None => {
                             tracing::warn!("tray command channel closed; continuing without tray commands");
                             append_portable_log(
                                 &log_path,
@@ -2723,9 +2659,7 @@ async fn run_node(
                         *peer
                     }
                     Some(AcceptEvent::Failed(message)) => {
-                        if let Some(tray) = &tray {
-                            tray.error(message).await;
-                        }
+                        hub.error(message);
                         continue;
                     }
                     None => anyhow::bail!("connection acceptor stopped"),
@@ -2775,9 +2709,8 @@ async fn run_node(
                             if matches!(
                                 dial_failure(&message),
                                 DialFailure::UpgradeRequired | DialFailure::Other
-                            ) && let Some(tray) = &tray
-                            {
-                                tray.error(message).await;
+                            ) {
+                                hub.error(message);
                             }
                             continue;
                         }
@@ -2796,10 +2729,8 @@ async fn run_node(
                         *current = Some(edge_ui::NotificationComputer { name: peer_name.clone(), fingerprint: peer_fingerprint.clone() });
                     }
                     pairing_armed = false;
-                    if let Some(tray) = &tray {
-                        tray.pairing_armed(false).await;
-                        tray.connected(peer_name.clone()).await;
-                    }
+                    hub.pairing_armed(false);
+                    hub.connected(peer_name.clone());
                     let replaced = Notify::new();
                     let exit = {
                         let notification_link = notification_hub.and_then(|hub| hub.link(&connection.peer_fingerprint, connection.peer_supports_notifications).map(notification_hub::SessionLink::spawn));
@@ -2807,8 +2738,8 @@ async fn run_node(
                             connection,
                             &config,
                             &config_path,
-                            tray.as_ref(),
-                            &mut tray_commands,
+                            &hub,
+                            &mut commands,
                             &connector_pause,
                             &log_path,
                             clipboard_hub.as_ref().map(ClipboardHub::subscribe),
@@ -2858,18 +2789,14 @@ async fn run_node(
                         Ok(ControllerSessionExit::DisconnectRequested) => {
                             connection_enabled = false;
                             dial_at = None;
-                            if let Some(tray) = &tray {
-                                tray.disconnected_by_user().await;
-                            }
+                            hub.disconnected_by_user();
                         }
                         Err(error) => {
                             append_portable_log(
                                 &log_path,
                                 format!("session with {peer_name} ended: {error:#}"),
                             );
-                            if let Some(tray) = &tray {
-                                tray.disconnected(Some(error.to_string())).await;
-                            }
+                            hub.disconnected(Some(error.to_string()));
                         }
                     }
                     continue;
@@ -2970,9 +2897,7 @@ async fn run_node(
             let (peer_trusted, peer_armed) = match read_pairing_status(&mut session).await {
                 Ok(status) => status,
                 Err(error) => {
-                    if let Some(tray) = &tray {
-                        tray.error(error.to_string()).await;
-                    }
+                    hub.error(error.to_string());
                     append_portable_log(
                         &log_path,
                         format!("failed pairing status exchange: {error:#}"),
@@ -2984,9 +2909,7 @@ async fn run_node(
                 if !session_pairing_armed || !peer_armed {
                     let message = "the saved peer identity changed; choose 'Pair or replace peer...' on both computers";
                     reject_pairing(&mut session, "pairing_not_armed", message).await;
-                    if let Some(tray) = &tray {
-                        tray.error(message.to_string()).await;
-                    }
+                    hub.error(message.to_string());
                     append_portable_log(&log_path, message);
                     continue;
                 }
@@ -3032,18 +2955,14 @@ async fn run_node(
                     false
                 };
                 pairing_armed = false;
-                if let Some(tray) = &tray {
-                    tray.pairing_armed(false).await;
-                }
+                hub.pairing_armed(false);
                 if !accepted || !peer_accepted {
                     let message = if accepted {
                         "pairing was declined on the peer"
                     } else {
                         "pairing was cancelled on this computer"
                     };
-                    if let Some(tray) = &tray {
-                        tray.error(message.to_string()).await;
-                    }
+                    hub.error(message.to_string());
                     append_portable_log(&log_path, message);
                     continue;
                 }
@@ -3062,18 +2981,14 @@ async fn run_node(
         } else if !controller_trusted {
             let message = "peer does not support two-sided pairing confirmation; update it first";
             reject_pairing(&mut session, "pairing_update_required", message).await;
-            if let Some(tray) = &tray {
-                tray.error(message.to_string()).await;
-            }
+            hub.error(message.to_string());
             append_portable_log(&log_path, message);
             continue;
         }
 
         if pairing_armed {
             pairing_armed = false;
-            if let Some(tray) = &tray {
-                tray.pairing_armed(false).await;
-            }
+            hub.pairing_armed(false);
         }
 
         if let Ok(mut current) = connected_notification_peer.lock() {
@@ -3085,9 +3000,7 @@ async fn run_node(
         if let Some(hub) = notification_hub {
             hub.set_peer_name(&peer_fingerprint, &hello.device_name);
         }
-        if let Some(tray) = &tray {
-            tray.connected(hello.device_name.clone()).await;
-        }
+        hub.connected(hello.device_name.clone());
         let controller_supports_audio_playback = hello
             .node_capabilities
             .contains(&NodeCapability::AudioPlaybackV1);
@@ -3112,14 +3025,11 @@ async fn run_node(
             .iter()
             .any(|extension| extension == INPUT_TOGGLE_EXTENSION);
         let controller_clipboard = ClipboardPeerFeatures::from_extensions(&hello.extensions);
-        if let Some(tray) = &tray {
-            tray.audio_route(
-                tray::AudioChoice::Off,
-                controller_supports_audio_playback,
-                controller_supports_audio_capture && controller_supports_audio_route,
-            )
-            .await;
-        }
+        hub.audio_route(
+            AudioChoice::Off,
+            controller_supports_audio_playback,
+            controller_supports_audio_capture && controller_supports_audio_route,
+        );
 
         let requested_monitor = config.input.inject.output.as_str();
         let screen_info = match hyprland_screen_info(requested_monitor).await {
@@ -3158,8 +3068,8 @@ async fn run_node(
                 &config,
                 &config_path,
                 &backend,
-                tray.as_ref(),
-                &mut tray_commands,
+                &hub,
+                &mut commands,
                 &log_path,
                 screen_info,
                 audio_socket,
@@ -3235,16 +3145,12 @@ async fn run_node(
             Ok(ControllerSessionExit::DisconnectRequested) => {
                 connection_enabled = false;
                 replacement = None;
-                if let Some(tray) = &tray {
-                    tray.disconnected_by_user().await;
-                }
+                hub.disconnected_by_user();
                 tracing::info!("disconnect requested from tray");
                 append_portable_log(&log_path, "disconnect requested from tray");
             }
             Err(err) => {
-                if let Some(tray) = &tray {
-                    tray.disconnected(Some(err.to_string())).await;
-                }
+                hub.disconnected(Some(err.to_string()));
                 tracing::warn!(%err, "controller session ended");
                 append_portable_log(&log_path, format!("controller session ended: {err:#}"));
             }
@@ -3255,6 +3161,7 @@ async fn run_node(
     }
 
     backend.all_keys_up().await.ok();
+    hub.shutdown();
     if let Some(tray) = &tray {
         tray.shutdown().await;
     }
@@ -3513,7 +3420,8 @@ async fn start_phone_sessions(
     identity: &IdentityKey,
     listen_addr: std::net::SocketAddr,
     clipboard_hub: Option<&ClipboardHub>,
-    tray: Option<&ReceiverTrayHandle>,
+    hub: &ReceiverHub,
+    pins: &PinStore,
     log_path: &Path,
     notifications: notification_setup::NotificationControl,
     config_path: &Path,
@@ -3545,19 +3453,22 @@ async fn start_phone_sessions(
         None
     };
     phones.set_media_hub(media_hub::MediaHub::new(art_fetcher));
-    if config.files.enabled {
-        let hub = files_hub::FilesHub::new(files_hub::FilesSettings::from_config(
+    let files_hub = if config.files.enabled {
+        let files = files_hub::FilesHub::new(files_hub::FilesSettings::from_config(
             &config.files,
             &config.device_name,
             &edge_common::default_state_dir(),
         ));
         // A phone's offer that waits for an answer opens hyprKvm's popup.
         let (ui_config, ui_log) = (config_path.to_path_buf(), log_path.to_path_buf());
-        hub.on_ask(Arc::new(move || {
+        files.on_ask(Arc::new(move || {
             open_hyprkvm("files", &ui_config, &ui_log);
         }));
-        phones.set_files_hub(hub);
-    }
+        phones.set_files_hub(files.clone());
+        Some(files)
+    } else {
+        None
+    };
     if notifications.hub.is_some()
         && let Some(shell) = notification_setup::detect_shell()
         && std::fs::read_to_string(&shell)
@@ -3573,12 +3484,11 @@ async fn start_phone_sessions(
     {
         tracing::warn!(%error, "couldn't refresh the installed Quickshell notification bridge");
     }
-    if let Some(tray) = tray {
-        phones.set_tray(tray.clone()).await;
-    }
+    phones.set_hub(hub.clone(), pins);
     let control = control::spawn_server(
         phones.requests(),
-        tray.cloned(),
+        hub.clone(),
+        files_hub,
         log_path,
         notifications,
         config_path,
@@ -3856,8 +3766,8 @@ async fn handle_controller(
     config: &AppConfig,
     config_path: &Path,
     backend: &ReceiverBackend,
-    tray: Option<&ReceiverTrayHandle>,
-    tray_commands: &mut Option<mpsc::UnboundedReceiver<TrayCommand>>,
+    hub: &ReceiverHub,
+    commands: &mut mpsc::UnboundedReceiver<ReceiverCommand>,
     log_path: &Path,
     screen_info: Option<ScreenInfo>,
     audio_socket: Arc<UdpSocket>,
@@ -3928,29 +3838,23 @@ async fn handle_controller(
     let mut prepared_role: Option<edge_protocol::RoleState> = None;
     let mut role_request_deadline: Option<tokio::time::Instant> = None;
     let role_store = RoleStore::new(default_state_dir().join("role.toml"));
-    if let Some(tray) = tray {
-        tray.input_forwarding(true).await;
-        tray.audio_route(
-            tray::AudioChoice::Off,
-            controller_supports_audio_playback,
-            controller_supports_audio_capture && controller_supports_audio_route,
-        )
-        .await;
-    }
+    hub.input_forwarding(true);
+    hub.audio_route(
+        AudioChoice::Off,
+        controller_supports_audio_playback,
+        controller_supports_audio_capture && controller_supports_audio_route,
+    );
 
     loop {
-        if let Some(tray) = tray {
-            tray.input_activity(
-                input_forwarding_enabled
-                    && !session_paused
-                    && if local_is_controller {
-                        capture_input_active
-                    } else {
-                        input_epoch.accepts_input()
-                    },
-            )
-            .await;
-        }
+        hub.input_activity(
+            input_forwarding_enabled
+                && !session_paused
+                && if local_is_controller {
+                    capture_input_active
+                } else {
+                    input_epoch.accepts_input()
+                },
+        );
         if !session_paused && writer.bulk_is_due() && clipboard_sync.outgoing.is_some() {
             match clipboard_sync.send_next_image_frame(&mut writer).await {
                 Ok(true) => {
@@ -3959,6 +3863,10 @@ async fn handle_controller(
                 Ok(false) => {}
                 Err(error) => {
                     tracing::warn!(%error, "failed to send Linux clipboard image chunk");
+                    append_portable_log(
+                        log_path,
+                        format!("failed to send Linux clipboard image chunk: {error}"),
+                    );
                     clipboard_sync.outgoing = None;
                 }
             }
@@ -3987,15 +3895,12 @@ async fn handle_controller(
                     {
                         capture.arm().await.ok();
                     }
-                    if let Some(tray) = tray {
-                        tray.role_assignment(
-                            config.device_name.clone(),
-                            controller_name.to_string(),
-                            local_is_controller,
-                            role_switch_available && !session_paused,
-                        )
-                        .await;
-                    }
+                    hub.role_assignment(
+                        config.device_name.clone(),
+                        controller_name.to_string(),
+                        local_is_controller,
+                        role_switch_available && !session_paused,
+                    );
                     tracing::warn!("role request timed out; retained committed assignment");
                 }
                 let input_active = if local_is_controller {
@@ -4059,9 +3964,7 @@ async fn handle_controller(
                             &Frame::input(role_epoch, event),
                         )
                         .await?;
-                        if let Some(tray) = tray {
-                            tray.input_event();
-                        }
+                        hub.input_event();
                     }
                     Some(CaptureEvent::Activated { .. }) => {
                         // Nothing would forward this input, so the grab must
@@ -4126,7 +4029,7 @@ async fn handle_controller(
                                 &mut writer,
                                 controller_fingerprint,
                                 controller_name,
-                                tray,
+                                hub,
                                 log_path,
                                 error,
                             )
@@ -4257,18 +4160,18 @@ async fn handle_controller(
                 drop(audio_receiver.take());
                 return Ok(ControllerSessionExit::Replaced);
             }
-            command = recv_tray_command(tray_commands) => {
+            command = commands.recv() => {
                 match command {
-                    TrayCommandEvent::Command(TrayCommand::OpenSettings) => {
+                    Some(ReceiverCommand::OpenSettings) => {
                         open_receiver_settings(config_path, log_path);
                     }
-                    TrayCommandEvent::Command(TrayCommand::AddPhone) => {
+                    Some(ReceiverCommand::AddPhone) => {
                         open_phone_pairing(config_path, log_path);
                     }
-                    TrayCommandEvent::Command(TrayCommand::ArmPairing) => {
+                    Some(ReceiverCommand::ArmPairing) => {
                         tracing::debug!("ignored pairing request while connected");
                     }
-                    TrayCommandEvent::Command(TrayCommand::Quit) => {
+                    Some(ReceiverCommand::Quit) => {
                         drop(audio_start_task.take());
                         if let Some(sender) = audio_sender.take() {
                             sender.stop().await.ok();
@@ -4276,7 +4179,7 @@ async fn handle_controller(
                         drop(audio_receiver.take());
                         return Ok(ControllerSessionExit::QuitRequested);
                     }
-                    TrayCommandEvent::Command(TrayCommand::Disconnect) => {
+                    Some(ReceiverCommand::Disconnect) => {
                         if controller_supports_role_switch {
                             session_paused = true;
                             drop(audio_start_task.take());
@@ -4292,16 +4195,13 @@ async fn handle_controller(
                                 &Frame::Role(RoleEvent::SetPaused { paused: true }),
                             )
                             .await?;
-                            if let Some(tray) = tray {
-                                tray.session_paused(true).await;
-                                tray.role_assignment(
-                                    config.device_name.clone(),
-                                    controller_name.to_string(),
-                                    local_is_controller,
-                                    false,
-                                )
-                                .await;
-                            }
+                            hub.session_paused(true);
+                            hub.role_assignment(
+                                config.device_name.clone(),
+                                controller_name.to_string(),
+                                local_is_controller,
+                                false,
+                            );
                             continue;
                         }
                         drop(audio_start_task.take());
@@ -4320,7 +4220,7 @@ async fn handle_controller(
                         .ok();
                         return Ok(ControllerSessionExit::DisconnectRequested);
                     }
-                    TrayCommandEvent::Command(TrayCommand::Reconnect) => {
+                    Some(ReceiverCommand::Reconnect) => {
                         if controller_supports_role_switch {
                             session_paused = false;
                             write_secure_frame_writer(
@@ -4334,19 +4234,16 @@ async fn handle_controller(
                             {
                                 capture.arm().await?;
                             }
-                            if let Some(tray) = tray {
-                                tray.session_paused(false).await;
-                                tray.role_assignment(
-                                    config.device_name.clone(),
-                                    controller_name.to_string(),
-                                    local_is_controller,
-                                    role_switch_available,
-                                )
-                                .await;
-                            }
+                            hub.session_paused(false);
+                            hub.role_assignment(
+                                config.device_name.clone(),
+                                controller_name.to_string(),
+                                local_is_controller,
+                                role_switch_available,
+                            );
                         }
                     }
-                    TrayCommandEvent::Command(TrayCommand::SetController(choice)) => {
+                    Some(ReceiverCommand::SetController(choice)) => {
                         let requested = match choice {
                             ControllerChoice::Local => local_fingerprint,
                             ControllerChoice::Peer => controller_fingerprint,
@@ -4368,16 +4265,14 @@ async fn handle_controller(
                             role_request_deadline = Some(
                                 tokio::time::Instant::now() + Duration::from_secs(5),
                             );
-                            if let Some(tray) = tray {
-                                tray.role_switching(true).await;
-                            }
+                            hub.role_switching(true);
                         }
                     }
-                    TrayCommandEvent::Command(TrayCommand::ToggleInputForwarding) => {
-                        if prepared_role.is_some() {
+                    Some(ReceiverCommand::SetInputForwarding(enabled)) => {
+                        if prepared_role.is_some() || input_forwarding_enabled == enabled {
                             continue;
                         }
-                        input_forwarding_enabled = !input_forwarding_enabled;
+                        input_forwarding_enabled = enabled;
                         if !input_forwarding_enabled {
                             backend.all_keys_up().await.ok();
                             return_watcher.record_control(
@@ -4387,9 +4282,7 @@ async fn handle_controller(
                         } else if local_is_controller && let Some(capture) = &capture {
                             capture.arm().await?;
                         }
-                        if let Some(tray) = tray {
-                            tray.input_forwarding(input_forwarding_enabled).await;
-                        }
+                        hub.input_forwarding(input_forwarding_enabled);
                         append_portable_log(
                             log_path,
                             format!(
@@ -4414,13 +4307,13 @@ async fn handle_controller(
                             .await?;
                         }
                     }
-                    TrayCommandEvent::Command(TrayCommand::SetAudio(choice)) => {
+                    Some(ReceiverCommand::SetAudio(choice)) => {
                         let source_fingerprint = match choice {
-                            tray::AudioChoice::Off => None,
-                            tray::AudioChoice::Local if controller_supports_audio_playback => {
+                            AudioChoice::Off => None,
+                            AudioChoice::Local if controller_supports_audio_playback => {
                                 Some(local_fingerprint.to_string())
                             }
-                            tray::AudioChoice::Peer if controller_supports_audio_capture && controller_supports_audio_route => {
+                            AudioChoice::Peer if controller_supports_audio_capture && controller_supports_audio_route => {
                                 Some(controller_fingerprint.to_string())
                             }
                             _ => {
@@ -4437,7 +4330,7 @@ async fn handle_controller(
                         };
                         write_secure_frame_writer(&mut writer, &Frame::Audio(control)).await?;
                     }
-                    TrayCommandEvent::Closed => {
+                    None => {
                         tracing::warn!("tray command channel closed; continuing session without tray commands");
                         append_portable_log(
                             log_path,
@@ -4484,9 +4377,7 @@ async fn handle_controller(
                     Ok(true) => {
                         stats.clipboard = stats.clipboard.saturating_add(1);
                         tracing::info!("sent changed Linux clipboard to controller");
-                        if let Some(tray) = tray {
-                            tray.clipboard_event();
-                        }
+                        hub.clipboard_event();
                     }
                     Ok(false) => {}
                     Err(error) => {
@@ -4546,9 +4437,7 @@ async fn handle_controller(
                             // Keep accepting pointer input in the current epoch.
                             // Only an explicit control event ends remote entry.
                             backend.all_keys_up().await?;
-                            if let Some(tray) = tray {
-                                tray.input_event();
-                            }
+                            hub.input_event();
                             continue;
                         }
                         if !input_forwarding_enabled {
@@ -4565,9 +4454,7 @@ async fn handle_controller(
                         if is_motion {
                             return_watcher.note_motion();
                         }
-                        if let Some(tray) = tray {
-                            tray.input_event();
-                        }
+                        hub.input_event();
                     }
                     Frame::Clipboard(event) => {
                         if session_paused {
@@ -4576,14 +4463,15 @@ async fn handle_controller(
                         match clipboard_sync.handle_event(config, &mut writer, event).await {
                             Ok(true) => {
                                 stats.clipboard = stats.clipboard.saturating_add(1);
-                                if let Some(tray) = tray {
-                                    tray.clipboard_event();
-                                }
+                                hub.clipboard_event();
                             }
                             Ok(false) => {}
                             Err(error) => {
                                 tracing::warn!(%error, "failed to synchronize controller clipboard");
-                                append_portable_log(log_path, format!("failed to synchronize controller clipboard: {error}"));
+                                append_portable_log(
+                                    log_path,
+                                    format!("failed to synchronize controller clipboard: {error}"),
+                                );
                             }
                         }
                     }
@@ -4591,9 +4479,7 @@ async fn handle_controller(
                         if let Some(echo) = heartbeat_ping.incoming(&heartbeat, std::time::Instant::now()) {
                             write_secure_frame_writer(&mut writer, &Frame::Heartbeat(echo)).await?;
                         }
-                        if let Some(tray) = tray {
-                            tray.peer_round_trip(heartbeat_ping.round_trip());
-                        }
+                        hub.peer_round_trip(heartbeat_ping.round_trip());
                     }
                     Frame::Control(control) => {
                         if control.role_epoch != role_epoch {
@@ -4620,9 +4506,7 @@ async fn handle_controller(
                                 return_watcher.record_control(
                                     &ControlEvent::SetInputForwarding { enabled },
                                 );
-                                if let Some(tray) = tray {
-                                    tray.input_forwarding(enabled).await;
-                                }
+                                hub.input_forwarding(enabled);
                                 stats.control = stats.control.saturating_add(1);
                                 append_portable_log(
                                     log_path,
@@ -4791,17 +4675,15 @@ async fn handle_controller(
                         }
                         audio_receiver = None;
                         let choice = match audio_source.as_deref() {
-                            Some(source) if source == local_fingerprint => tray::AudioChoice::Local,
-                            Some(source) if source == controller_fingerprint => tray::AudioChoice::Peer,
-                            _ => tray::AudioChoice::Off,
+                            Some(source) if source == local_fingerprint => AudioChoice::Local,
+                            Some(source) if source == controller_fingerprint => AudioChoice::Peer,
+                            _ => AudioChoice::Off,
                         };
-                        if let Some(tray) = tray {
-                            tray.audio_route(
-                                choice,
-                                controller_supports_audio_playback,
-                                controller_supports_audio_capture && controller_supports_audio_route,
-                            ).await;
-                        }
+                        hub.audio_route(
+                            choice,
+                            controller_supports_audio_playback,
+                            controller_supports_audio_capture && controller_supports_audio_route,
+                        );
                         if audio_source.as_deref() == Some(local_fingerprint) && !session_paused {
                             write_secure_frame_writer(
                                 &mut writer,
@@ -4894,13 +4776,11 @@ async fn handle_controller(
                             sender.stop().await.ok();
                         }
                         audio_receiver = None;
-                        if let Some(tray) = tray {
-                            tray.audio_route(
-                                if enabled { tray::AudioChoice::Local } else { tray::AudioChoice::Off },
-                                controller_supports_audio_playback,
-                                false,
-                            ).await;
-                        }
+                        hub.audio_route(
+                            if enabled { AudioChoice::Local } else { AudioChoice::Off },
+                            controller_supports_audio_playback,
+                            false,
+                        );
                         if enabled && !session_paused {
                             write_secure_frame_writer(
                                 &mut writer,
@@ -4981,24 +4861,21 @@ async fn handle_controller(
                         capture_input_active = false;
                         prepared_role = None;
                         role_request_deadline = None;
-                        if let Some(tray) = tray {
-                            tray.input_forwarding(input_forwarding_enabled).await;
-                            tray.session_paused(session_paused).await;
-                            tray.role_assignment(
-                                config.device_name.clone(),
-                                controller_name.to_string(),
-                                local_is_controller,
-                                role_switch_available && !session_paused,
-                            )
-                            .await;
-                        }
+                        hub.input_forwarding(input_forwarding_enabled);
+                        hub.session_paused(session_paused);
+                        hub.role_assignment(
+                            config.device_name.clone(),
+                            controller_name.to_string(),
+                            local_is_controller,
+                            role_switch_available && !session_paused,
+                        );
                         if let Some(error) = capture_failure {
                             if role_switch_available && !session_paused {
                                 request_connector_control_after_capture_failure(
                                     &mut writer,
                                     controller_fingerprint,
                                     controller_name,
-                                    tray,
+                                    hub,
                                     log_path,
                                     error,
                                 )
@@ -5006,11 +4883,10 @@ async fn handle_controller(
                                 role_request_deadline = Some(
                                     tokio::time::Instant::now() + Duration::from_secs(5),
                                 );
-                            } else if let Some(tray) = tray {
-                                tray.role_failure(format!(
+                            } else {
+                                hub.role_failure(format!(
                                     "Linux input capture unavailable: {error}"
-                                ))
-                                .await;
+                                ));
                             }
                         }
                         tracing::info!(
@@ -5085,9 +4961,7 @@ async fn handle_controller(
                         role_request_deadline = Some(
                             tokio::time::Instant::now() + Duration::from_secs(5),
                         );
-                        if let Some(tray) = tray {
-                            tray.role_switching(true).await;
-                        }
+                        hub.role_switching(true);
                         write_secure_frame_writer(
                             &mut writer,
                             &Frame::Role(RoleEvent::Ready {
@@ -5136,7 +5010,7 @@ async fn handle_controller(
                                     &mut writer,
                                     controller_fingerprint,
                                     controller_name,
-                                    tray,
+                                    hub,
                                     log_path,
                                     error,
                                 )
@@ -5157,15 +5031,12 @@ async fn handle_controller(
                             &Frame::Role(RoleEvent::Applied { role_epoch }),
                         )
                         .await?;
-                        if let Some(tray) = tray {
-                            tray.role_assignment(
-                                config.device_name.clone(),
-                                controller_name.to_string(),
-                                local_is_controller,
-                                role_switch_available && !session_paused,
-                            )
-                            .await;
-                        }
+                        hub.role_assignment(
+                            config.device_name.clone(),
+                            controller_name.to_string(),
+                            local_is_controller,
+                            role_switch_available && !session_paused,
+                        );
                     }
                     Frame::Role(RoleEvent::Abort(abort)) => {
                         let Some(_prepared) = prepared_role.as_ref() else {
@@ -5188,17 +5059,14 @@ async fn handle_controller(
                         {
                             capture.arm().await?;
                         }
-                        if let Some(tray) = tray {
-                            tray.role_assignment(
-                                config.device_name.clone(),
-                                controller_name.to_string(),
-                                local_is_controller,
-                                role_switch_available && !session_paused,
-                            )
-                            .await;
-                            if let Some(detail) = abort.failure_detail {
-                                tray.role_failure(detail).await;
-                            }
+                        hub.role_assignment(
+                            config.device_name.clone(),
+                            controller_name.to_string(),
+                            local_is_controller,
+                            role_switch_available && !session_paused,
+                        );
+                        if let Some(detail) = abort.failure_detail {
+                            hub.role_failure(detail);
                         }
                     }
                     Frame::Role(RoleEvent::SetPaused { paused }) => {
@@ -5217,17 +5085,14 @@ async fn handle_controller(
                         } else if local_is_controller && let Some(capture) = &capture {
                             capture.arm().await?;
                         }
-                        if let Some(tray) = tray {
-                            tray.input_forwarding(input_forwarding_enabled).await;
-                            tray.session_paused(paused).await;
-                            tray.role_assignment(
-                                config.device_name.clone(),
-                                controller_name.to_string(),
-                                local_is_controller,
-                                role_switch_available && !paused,
-                            )
-                            .await;
-                        }
+                        hub.input_forwarding(input_forwarding_enabled);
+                        hub.session_paused(paused);
+                        hub.role_assignment(
+                            config.device_name.clone(),
+                            controller_name.to_string(),
+                            local_is_controller,
+                            role_switch_available && !paused,
+                        );
                     }
                     Frame::Role(
                         RoleEvent::Request { .. }
@@ -5246,18 +5111,6 @@ async fn handle_controller(
                     Frame::Hello(_) | Frame::Error(_) | Frame::Pairing(_) | Frame::Phone(_) | Frame::Notification(_) => {}
                 }
             },
-            _ = clipboard_send.tick(), if !session_paused && clipboard_sync.outgoing.is_some() => {
-                match clipboard_sync.send_next_image_frame(&mut writer).await {
-                    Ok(true) => {
-                        tracing::info!("completed Linux clipboard image transfer to controller");
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, "failed to send Linux clipboard image chunk");
-                        clipboard_sync.outgoing = None;
-                    }
-                }
-            },
         }
     }
 }
@@ -5269,8 +5122,8 @@ async fn handle_controller(
     _config: &AppConfig,
     _config_path: &Path,
     _backend: &ReceiverBackend,
-    _tray: Option<&ReceiverTrayHandle>,
-    _tray_commands: &mut Option<mpsc::UnboundedReceiver<TrayCommand>>,
+    _hub: &ReceiverHub,
+    _commands: &mut mpsc::UnboundedReceiver<ReceiverCommand>,
     _log_path: &Path,
     _screen_info: Option<ScreenInfo>,
     _audio_socket: Arc<UdpSocket>,
@@ -6012,27 +5865,6 @@ fn spawn_controller_reader(mut reader: TcpFrameReader) -> mpsc::UnboundedReceive
         }
     });
     receiver
-}
-
-enum TrayCommandEvent {
-    Command(TrayCommand),
-    Closed,
-}
-
-async fn recv_tray_command(
-    receiver: &mut Option<mpsc::UnboundedReceiver<TrayCommand>>,
-) -> TrayCommandEvent {
-    let Some(command_rx) = receiver.as_mut() else {
-        return future::pending().await;
-    };
-
-    match command_rx.recv().await {
-        Some(command) => TrayCommandEvent::Command(command),
-        None => {
-            *receiver = None;
-            TrayCommandEvent::Closed
-        }
-    }
 }
 
 async fn write_secure_frame(session: &mut NoiseSession<TcpStream>, frame: &Frame) -> Result<()> {

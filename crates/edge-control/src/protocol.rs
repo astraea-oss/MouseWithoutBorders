@@ -122,6 +122,12 @@ pub enum Request {
         player_id: u64,
         action: PhoneMediaAction,
     },
+    /// Inspect a paired phone or computer's grants by name or fingerprint.
+    /// Reply [`Reply::DeviceGrants`].
+    DeviceGrants {
+        kind: DeviceKind,
+        target: String,
+    },
     /// Allow or stop what a connected phone may use (live and saved).
     /// Turning one off stops it on the phone before the reply.
     SetPhoneGrant {
@@ -129,10 +135,16 @@ pub enum Request {
         grant: PhoneGrant,
         enabled: bool,
     },
+    /// Allow or stop what a paired computer may use (persisted).
+    SetPeerGrant {
+        fingerprint: String,
+        grant: PeerGrant,
+        enabled: bool,
+    },
     /// Reply [`Reply::Transfers`]: recent file transfers with phones.
     Transfers,
-    /// Queue files the user picked for a phone (by fingerprint). It starts
-    /// once the phone is connected. Reply [`Reply::Message`].
+    /// Queue files the user picked for a phone (by name or fingerprint). It
+    /// starts once the phone is connected. Reply [`Reply::TransferQueued`].
     SendFilesToPhone {
         fingerprint: String,
         paths: Vec<PathBuf>,
@@ -176,6 +188,31 @@ pub struct PhoneNowPlaying {
     pub can_pause: bool,
     pub can_next: bool,
     pub can_previous: bool,
+}
+
+/// Which kind of paired device a grant query addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    Phone,
+    Peer,
+}
+
+/// What a paired computer can be allowed to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerGrant {
+    /// Send and receive files.
+    Files,
+}
+
+/// A paired phone or computer's resolved identity and grant states.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceGrants {
+    pub name: String,
+    pub fingerprint: String,
+    pub connected: bool,
+    pub grants: Vec<(String, bool)>,
 }
 
 /// What a phone can be allowed to use, beyond the basics every paired phone
@@ -303,6 +340,11 @@ pub enum Reply {
     Transfers {
         transfers: Vec<FileTransfer>,
     },
+    TransferQueued {
+        id: String,
+        message: String,
+    },
+    DeviceGrants(DeviceGrants),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
