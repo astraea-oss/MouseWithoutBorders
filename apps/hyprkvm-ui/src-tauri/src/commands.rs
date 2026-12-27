@@ -335,10 +335,10 @@ mod tests {
             "hyprkvm-ui-offline-settings-{}-{nanos}.toml",
             std::process::id()
         ));
-        edge_common::AppConfig::receiver_default()
-            .save(&path)
-            .await
-            .unwrap();
+        let mut initial = edge_common::AppConfig::receiver_default();
+        // Windows (`connector_only = true`) requires a non-empty peer host.
+        initial.peer.host = "192.168.1.10".into();
+        initial.save(&path).await.unwrap();
 
         let Reply::Settings(view) =
             dispatch_control(false, Some(path.clone()), Request::Settings, unreachable_online)
