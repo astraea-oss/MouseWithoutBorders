@@ -13,7 +13,6 @@ use std::{
 
 use edge_common::AppConfig;
 use edge_control::{
-    SettingsDraft,
     framing::{FrameError, parse_preamble, read_frame_async, supports, write_frame_async},
     protocol::{
         ClientMessage, ControlError, DeviceGrants, DeviceKind, ErrorKind, Event, FileTransfer,
@@ -1323,7 +1322,7 @@ mod tests {
         let before = std::fs::read_to_string(&context.config_path).unwrap();
         let (_, client, _events) = connect(context.clone()).await;
 
-        let base = SettingsDraft::from_config(&config);
+        let base = edge_control::SettingsDraft::from_config(&config);
         let mut draft = base.clone();
         draft.port = "0".into();
         let error = client
