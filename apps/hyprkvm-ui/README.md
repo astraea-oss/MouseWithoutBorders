@@ -6,8 +6,9 @@ egui windows during the migration described in
 
 The backend stays the only owner of sessions, identity, pins and settings
 and keeps running when this window closes or crashes. The UI talks to it
-over the local control endpoint using `crates/edge-control`, and acts only
-through the explicit commands in `src-tauri/src/commands.rs`.
+over the local Control Endpoint using `crates/edge-control`, and acts only
+through the explicit commands and exhaustive `control_request` allowlist in
+`src-tauri/src/commands.rs`.
 
 ## Status
 

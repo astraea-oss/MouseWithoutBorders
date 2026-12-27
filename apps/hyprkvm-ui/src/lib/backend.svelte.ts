@@ -127,8 +127,14 @@ export const actions = {
   phoneMedia: (fingerprint: string, playerId: number, action: PhoneMediaAction) =>
     controlDone({ type: 'phone_media_command', fingerprint, player_id: playerId, action }),
   /** Live and saved; turning one off stops it on the phone first. */
-  setPhoneGrant: (fingerprint: string, grant: PhoneGrant, enabled: boolean) =>
-    controlDone({ type: 'set_phone_grant', fingerprint, grant, enabled }),
+  setPhoneGrant: async (fingerprint: string, grant: PhoneGrant, enabled: boolean): Promise<void> => {
+    const reply = await invoke<Reply>('control_request', {
+      request: { type: 'set_phone_grant', fingerprint, grant, enabled } satisfies Request
+    });
+    if (reply.type !== 'done' && reply.type !== 'message') {
+      throw { kind: 'failed', message: `unexpected reply from the backend: ${reply.type}` } satisfies UiError;
+    }
+  },
   /** Opens the desktop's file chooser; null if it was cancelled. */
   sendFilesToPhone: (fingerprint: string, name: string) =>
     invoke<string | null>('send_files_to_phone', { fingerprint, name }),

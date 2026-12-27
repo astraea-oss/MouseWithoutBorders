@@ -25,13 +25,53 @@ fn unexpected(reply: Reply) -> UiError {
     )
 }
 
-fn offline_path(offline_config: Option<PathBuf>) -> Result<PathBuf> {
-    offline_config.ok_or_else(|| {
+fn offline_store(offline_config: Option<PathBuf>) -> Result<SettingsStore> {
+    let path = offline_config.ok_or_else(|| {
         UiError::new(
             ErrorKind::Unavailable,
             "start the backend once so hyprKvm knows which settings file it uses",
         )
-    })
+    })?;
+    Ok(SettingsStore::new(path, cfg!(windows)))
+}
+
+/// Exhaustive allowlist of [`Request`] variants JavaScript pages may invoke
+/// through [`control_request`]. Adding a new `Request` variant in
+/// `edge-control` requires an explicit allow/deny decision here.
+fn is_allowed_from_ui(request: &Request) -> bool {
+    match request {
+        Request::SetInputForwarding { .. }
+        | Request::SetController { .. }
+        | Request::SetAudio { .. }
+        | Request::Disconnect
+        | Request::Reconnect
+        | Request::ArmComputerPairing
+        | Request::CancelPhonePairing
+        | Request::UnpairPhone { .. }
+        | Request::Settings
+        | Request::ValidateSettings { .. }
+        | Request::SaveSettings { .. }
+        | Request::Autostart
+        | Request::SetAutostart { .. }
+        | Request::Notifications
+        | Request::InstallNotificationBridge { .. }
+        | Request::SendClipboardToPhone { .. }
+        | Request::StopPhoneView { .. }
+        | Request::PhoneMediaCommand { .. }
+        | Request::SetPhoneGrant { .. }
+        | Request::TransferAction { .. }
+        | Request::SetFilesAutoAccept { .. }
+        | Request::Quit => true,
+        // Owned by Backend's subscription, dedicated local Tauri commands, or CLI-only.
+        Request::Subscribe
+        | Request::Snapshot
+        | Request::StartPhonePairing
+        | Request::Diagnostics
+        | Request::DeviceGrants { .. }
+        | Request::SetPeerGrant { .. }
+        | Request::Transfers
+        | Request::SendFilesToPhone { .. } => false,
+    }
 }
 
 /// Validates and dispatches one control protocol request, falling back to
@@ -46,12 +86,7 @@ where
     F: FnOnce(Request) -> Fut,
     Fut: std::future::Future<Output = Result<Reply>>,
 {
-    // Pages never subscribe directly (Backend owns the single subscription)
-    // and never pass arbitrary filesystem paths to SendFilesToPhone.
-    if matches!(
-        request,
-        Request::Subscribe | Request::SendFilesToPhone { .. }
-    ) {
+    if !is_allowed_from_ui(&request) {
         return Err(UiError::new(
             ErrorKind::BadRequest,
             "this request is not allowed from the UI directly",
@@ -60,18 +95,17 @@ where
     if !connected {
         match request {
             Request::Settings => {
-                let store = SettingsStore::new(offline_path(offline_config)?, cfg!(windows));
-                let view = store.load().await?;
+                let view = offline_store(offline_config)?.load().await?;
                 return Ok(Reply::Settings(Box::new(view)));
             }
             Request::ValidateSettings { draft } => {
-                let store = SettingsStore::new(offline_path(offline_config)?, cfg!(windows));
-                let errors = store.validate(&draft, None).await?;
+                let errors = offline_store(offline_config)?.validate(&draft, None).await?;
                 return Ok(Reply::Validation { errors });
             }
             Request::SaveSettings { draft, base } => {
-                let store = SettingsStore::new(offline_path(offline_config)?, cfg!(windows));
-                store.save(&draft, &base, None).await?;
+                offline_store(offline_config)?
+                    .save(&draft, &base, None)
+                    .await?;
                 return Ok(Reply::Saved { restarting: false });
             }
             _ => {}
@@ -273,6 +307,15 @@ mod tests {
             Request::SendFilesToPhone {
                 fingerprint: "fp".into(),
                 paths: vec![PathBuf::from("/etc/passwd")],
+            },
+            Request::DeviceGrants {
+                kind: edge_control::protocol::DeviceKind::Phone,
+                target: "Pixel".into(),
+            },
+            Request::SetPeerGrant {
+                fingerprint: "fp".into(),
+                grant: edge_control::protocol::PeerGrant::Files,
+                enabled: true,
             },
         ] {
             let err = dispatch_control(true, None, req, unreachable_online)
