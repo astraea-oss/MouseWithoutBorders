@@ -3,16 +3,23 @@
 //! revocation or disconnect) ends both, and an unfinished send goes back to
 //! the hub to be retried on the next connection.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use anyhow::Result;
 use edge_files::{
     receiver::{self, Config, Receiver},
     sender::{self, Sender},
     storage::RealStorage,
 };
-use edge_protocol::{FileCancelReason, Frame, PhoneEvent};
+use edge_protocol::{
+    FileCancelReason, FileDecisionOutcome, FileRejection, Frame, PhoneEvent, scheduler::BulkClass,
+};
+use tokio::time;
 
-use crate::files_hub::{FilesHub, TransferView, notify, unix_ms};
+use crate::{
+    files_hub::{FilesHub, TransferView, notify, unix_ms},
+    phone::TaggedOutbox,
+};
 
 /// What a command from the CLI or tray asks of a transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -415,5 +422,243 @@ impl PhoneFiles {
                 view.state = "failed: file transfer was turned off".into()
             });
         }
+    }
+}
+
+/// Grant-aware file-transfer feature slot for one phone session.
+/// Owns startup, live revocation + `TaggedOutbox::purge("files")`, 1 s tick,
+/// paced bulk data pumping, and requeuing unfinished sends on drop.
+pub(crate) struct FilesFeature {
+    hub: Option<FilesHub>,
+    phone: String,
+    phone_name: String,
+    duplicates: bool,
+    sink: TaggedOutbox,
+    active: Option<PhoneFiles>,
+    tick: time::Interval,
+}
+
+impl FilesFeature {
+    pub fn new(
+        hub: Option<FilesHub>,
+        phone: String,
+        phone_name: String,
+        duplicates: bool,
+        sink: TaggedOutbox,
+    ) -> Self {
+        let mut tick = time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        Self {
+            hub,
+            phone,
+            phone_name,
+            duplicates,
+            sink,
+            active: None,
+            tick,
+        }
+    }
+
+    /// Starts file transfer when granted, or revokes and purges all queued
+    /// `"files"` frames before returning when revoked.
+    pub async fn set_granted(&mut self, granted: bool) -> Result<()> {
+        if granted {
+            if self.active.is_some() {
+                return Ok(());
+            }
+            let Some(hub) = &self.hub else {
+                return Ok(());
+            };
+            match PhoneFiles::start(hub.clone(), &self.phone, &self.phone_name, self.duplicates) {
+                Ok((started, out)) => {
+                    self.active = Some(started);
+                    self.send_control(out.control)?;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, phone = %self.phone_name, "file transfer unavailable");
+                }
+            }
+        } else {
+            if let Some(running) = self.active.take() {
+                running.revoke();
+            }
+            self.sink.purge().await;
+        }
+        Ok(())
+    }
+
+    pub async fn on_event(&mut self, event: PhoneEvent) -> Result<()> {
+        anyhow::ensure!(self.hub.is_some(), "file transfer was not negotiated");
+        match self.active.as_mut() {
+            Some(running) => {
+                let out = running.handle(event).await;
+                self.send_control(out.control)?;
+            }
+            None => {
+                if let PhoneEvent::FileOfferEnd { transfer_id } = event {
+                    self.sink.control(Frame::Phone(PhoneEvent::FileDecision {
+                        transfer_id,
+                        outcome: FileDecisionOutcome::Rejected(FileRejection::NotPermitted),
+                    }))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn on_action(&mut self, id: [u8; 16], action: FilesAction) -> Result<()> {
+        if let Some(running) = self.active.as_mut() {
+            let out = running.act(id, action).await;
+            self.send_control(out.control)?;
+        }
+        Ok(())
+    }
+
+    /// Cancellation-safe `select!` driver for 1 s ticks and paced file chunks.
+    pub async fn drive(&mut self) -> Result<()> {
+        let has_active = self.active.is_some();
+        let data_at = self.active.as_ref().and_then(PhoneFiles::next_data_at);
+        let bulk_free = self.sink.bulk_free(BulkClass::Files);
+        tokio::select! {
+            _ = self.tick.tick(), if has_active => {
+                if let Some(running) = self.active.as_mut() {
+                    let out = running.tick().await;
+                    self.send_control(out.control)?;
+                }
+            }
+            () = sleep_until_or_never(data_at), if bulk_free => {
+                if let Some(running) = self.active.as_mut()
+                    && let Some(frame) = running.next_data().await
+                {
+                    self.sink.bulk(BulkClass::Files, frame)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn send_control(&self, frames: Vec<Frame>) -> Result<()> {
+        for frame in frames {
+            self.sink.control(frame)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FilesFeature {
+    fn drop(&mut self) {
+        if let Some(files) = self.active.take() {
+            files.stop();
+        }
+    }
+}
+
+async fn sleep_until_or_never(at: Option<Instant>) {
+    match at {
+        Some(at) => time::sleep_until(time::Instant::from_std(at)).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files_hub::FilesSettings;
+    use edge_protocol::outbox::{FrameWrite, Outbox};
+    use tokio::sync::mpsc;
+
+    struct RecordingWriter(mpsc::UnboundedSender<Frame>);
+
+    impl FrameWrite for RecordingWriter {
+        async fn write_frame(&mut self, frame: &Frame) -> Result<(), String> {
+            self.0.send(frame.clone()).map_err(|e| e.to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn ungranted_offer_returns_not_permitted_and_revocation_purges_files_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = FilesHub::new(FilesSettings::from_config(
+            &edge_common::FilesConfig::default(),
+            "Lua",
+            dir.path(),
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (outbox, _task) = Outbox::start(RecordingWriter(tx));
+        let sink = TaggedOutbox::new(outbox, "files");
+
+        let mut feature = FilesFeature::new(
+            Some(hub.clone()),
+            "fp-phone".into(),
+            "Pixel".into(),
+            true,
+            sink,
+        );
+
+        // Negotiated, not granted -> FileOfferEnd gets Rejected(NotPermitted).
+        feature
+            .on_event(PhoneEvent::FileOfferEnd {
+                transfer_id: [9; 16],
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Frame::Phone(PhoneEvent::FileDecision {
+                transfer_id,
+                outcome: FileDecisionOutcome::Rejected(FileRejection::NotPermitted),
+            })) if transfer_id == [9; 16]
+        ));
+
+        // Grant -> emits FilesInfo and offers queued send.
+        let file = dir.path().join("hello.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let queued_id = hub.queue_send("fp-phone", "Pixel", &[file]).unwrap();
+        feature.set_granted(true).await.unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Frame::Phone(PhoneEvent::FilesInfo { .. }))
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Frame::Phone(PhoneEvent::FileOfferStart { transfer_id, .. })) if transfer_id == queued_id
+        ));
+
+        // Revoke -> marks transfer failed, purges tag, and does not requeue.
+        feature.set_granted(false).await.unwrap();
+        let view = hub.list().into_iter().find(|v| v.id == queued_id).unwrap();
+        assert!(view.state.contains("turned off"), "{}", view.state);
+        assert!(hub.take_send("fp-phone").is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_files_feature_requeues_unfinished_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = FilesHub::new(FilesSettings::from_config(
+            &edge_common::FilesConfig::default(),
+            "Lua",
+            dir.path(),
+        ));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (outbox, _task) = Outbox::start(RecordingWriter(tx));
+        let sink = TaggedOutbox::new(outbox, "files");
+
+        let file = dir.path().join("retry.txt");
+        std::fs::write(&file, b"retry-me").unwrap();
+        let queued_id = hub.queue_send("fp-phone", "Pixel", &[file]).unwrap();
+
+        {
+            let mut feature = FilesFeature::new(
+                Some(hub.clone()),
+                "fp-phone".into(),
+                "Pixel".into(),
+                true,
+                sink,
+            );
+            feature.set_granted(true).await.unwrap();
+        }
+        // Dropped without revocation -> send is returned to hub for retry.
+        let retried = hub.take_send("fp-phone").expect("unfinished send requeued");
+        assert_eq!(retried.transfer_id(), queued_id);
     }
 }

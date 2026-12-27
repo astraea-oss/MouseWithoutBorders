@@ -10,6 +10,8 @@ description = "UI-independent local control contract between the edge-kvm backen
 default = []
 # Async framing and a client for the local control endpoint.
 tokio = ["dep:tokio"]
+# TypeScript schema generation for desktop UIs.
+ts = ["dep:ts-rs", "edge-common/ts"]
 
 [dependencies]
 anyhow.workspace = true
@@ -18,6 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
+ts-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true

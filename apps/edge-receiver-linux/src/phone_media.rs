@@ -6,9 +6,10 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
+use anyhow::Result;
 use edge_media::{
     CommandError, MAX_PLAYERS, PlaybackStatus,
     artwork::Thumbnail,
@@ -16,13 +17,14 @@ use edge_media::{
 };
 use edge_protocol::{
     Frame, MEDIA_ARTWORK_CHUNK_BYTES, MediaCommandKind, MediaPlayer, MediaPlayerState,
-    MediaSubscription, PhoneEvent,
+    MediaSubscription, PhoneEvent, scheduler::BulkClass,
 };
-use tokio::{sync::watch, task::JoinSet};
+use tokio::{sync::watch, task::JoinSet, time};
 
 use crate::{
     media_hub::{Art, ArtKey, ForegroundGuard, MediaHub},
     media_mpris::{MprisHandle, PlayerId, PlayerView, Snapshot},
+    phone::TaggedOutbox,
 };
 
 /// In the background, a position that moved this far from where the phone
@@ -389,4 +391,208 @@ pub(crate) fn result_frame(request_id: u64, result: Result<(), CommandError>) ->
         request_id,
         error: result.err().map(wire::command_error),
     })
+}
+
+/// Grant-aware media remote feature slot for one phone session.
+/// Owns pre-grant subscription intent (`wanted`), startup, live revocation +
+/// `TaggedOutbox::purge("media")`, and paced artwork chunking.
+pub(crate) struct MediaFeature {
+    hub: Option<MediaHub>,
+    sink: TaggedOutbox,
+    granted: bool,
+    wanted: MediaSubscription,
+    active: Option<PhoneMedia>,
+    pace: time::Interval,
+}
+
+impl MediaFeature {
+    pub fn new(hub: Option<MediaHub>, sink: TaggedOutbox, granted: bool) -> Self {
+        let mut pace = time::interval(Duration::from_millis(2));
+        pace.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        Self {
+            hub,
+            sink,
+            granted,
+            wanted: MediaSubscription::Off,
+            active: None,
+            pace,
+        }
+    }
+
+    pub async fn set_granted(&mut self, granted: bool) -> Result<()> {
+        self.granted = granted;
+        if !granted {
+            if let Some(running) = self.active.take() {
+                running.stop().await;
+            }
+            self.sink.purge().await;
+            return Ok(());
+        }
+        if self.active.is_none()
+            && self.wanted != MediaSubscription::Off
+            && let Some(hub) = &self.hub
+        {
+            let (started, frames) = PhoneMedia::start(hub.clone(), self.wanted).await;
+            self.active = Some(started);
+            self.send_frames(frames)?;
+        }
+        Ok(())
+    }
+
+    pub async fn on_subscribe(&mut self, mode: MediaSubscription) -> Result<()> {
+        let Some(hub) = &self.hub else {
+            anyhow::bail!("media remote was not negotiated");
+        };
+        self.wanted = mode;
+        if mode == MediaSubscription::Off || !self.granted {
+            if let Some(running) = self.active.take() {
+                running.stop().await;
+            }
+            return Ok(());
+        }
+        let frames = match &mut self.active {
+            Some(running) => running.subscribe(mode),
+            None => {
+                let (started, frames) = PhoneMedia::start(hub.clone(), mode).await;
+                self.active = Some(started);
+                frames
+            }
+        };
+        self.send_frames(frames)
+    }
+
+    pub fn on_artwork_request(&mut self, hash: [u8; 32]) -> Result<()> {
+        anyhow::ensure!(self.hub.is_some(), "media remote was not negotiated");
+        if let Some(running) = &mut self.active {
+            running.resend_art(&hash);
+        }
+        Ok(())
+    }
+
+    pub fn on_command(
+        &mut self,
+        request_id: u64,
+        player_id: u64,
+        command: MediaCommandKind,
+    ) -> Result<()> {
+        anyhow::ensure!(self.hub.is_some(), "media remote was not negotiated");
+        let refused = if !self.granted {
+            Some(result_frame(request_id, Err(CommandError::PermissionDenied)))
+        } else if let Some(running) = &mut self.active {
+            running.command(request_id, player_id, command, Instant::now())
+        } else {
+            Some(result_frame(request_id, Err(CommandError::UnknownPlayer)))
+        };
+        if let Some(frame) = refused {
+            self.sink.control(frame)?;
+        }
+        Ok(())
+    }
+
+    /// Cancellation-safe `select!` driver for player updates, command results,
+    /// and paced artwork chunks.
+    pub async fn drive(&mut self) -> Result<()> {
+        let has_art = self.active.as_ref().is_some_and(PhoneMedia::has_art_to_send);
+        let bulk_free = self.sink.bulk_free(BulkClass::Artwork);
+        tokio::select! {
+            frames = media_next(&mut self.active) => {
+                self.send_frames(frames)?;
+            }
+            _ = self.pace.tick(), if has_art && bulk_free => {
+                if let Some(frame) = self.active.as_mut().and_then(PhoneMedia::next_art_chunk) {
+                    self.send_frame(frame)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn send_frames(&self, frames: Vec<Frame>) -> Result<()> {
+        for frame in frames {
+            self.send_frame(frame)?;
+        }
+        Ok(())
+    }
+
+    fn send_frame(&self, frame: Frame) -> Result<()> {
+        match &frame {
+            Frame::Phone(PhoneEvent::MediaState { state, .. }) => {
+                self.sink.latest(("media-state", state.player_id), frame)
+            }
+            Frame::Phone(PhoneEvent::MediaArtwork { .. }) => {
+                if !self.sink.bulk(BulkClass::Artwork, frame.clone())? {
+                    self.sink.control(frame)?;
+                }
+                Ok(())
+            }
+            _ => self.sink.control(frame),
+        }
+    }
+}
+
+async fn media_next(media: &mut Option<PhoneMedia>) -> Vec<Frame> {
+    match media {
+        Some(media) => media.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use edge_protocol::outbox::{FrameWrite, Outbox};
+    use tokio::sync::mpsc;
+
+    struct RecordingWriter(mpsc::UnboundedSender<Frame>);
+
+    impl FrameWrite for RecordingWriter {
+        async fn write_frame(&mut self, frame: &Frame) -> Result<(), String> {
+            self.0.send(frame.clone()).map_err(|e| e.to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn ungranted_media_remembers_subscription_and_refuses_commands() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (outbox, _task) = Outbox::start(RecordingWriter(tx));
+        let sink = TaggedOutbox::new(outbox, "media");
+        let mut feature = MediaFeature::new(Some(MediaHub::new(None)), sink, false);
+
+        // Subscribe before grant -> remembered in `wanted`, nothing sent yet.
+        feature
+            .on_subscribe(MediaSubscription::Foreground)
+            .await
+            .unwrap();
+        assert_eq!(feature.wanted, MediaSubscription::Foreground);
+        assert!(feature.active.is_none());
+
+        // Command while ungranted -> PermissionDenied.
+        feature
+            .on_command(7, 1, MediaCommandKind::Play)
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Frame::Phone(PhoneEvent::MediaCommandResult {
+                request_id: 7,
+                error: Some(edge_protocol::MediaCommandError::PermissionDenied),
+            }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn unnegotiated_media_is_a_protocol_error() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (outbox, _task) = Outbox::start(RecordingWriter(tx));
+        let sink = TaggedOutbox::new(outbox, "media");
+        let mut feature = MediaFeature::new(None, sink, true);
+
+        assert!(
+            feature
+                .on_subscribe(MediaSubscription::Background)
+                .await
+                .is_err()
+        );
+        assert!(feature.on_command(1, 1, MediaCommandKind::Pause).is_err());
+        assert!(feature.on_artwork_request([0; 32]).is_err());
+    }
 }

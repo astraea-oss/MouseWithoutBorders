@@ -1,18 +1,15 @@
-//! The only operations the bundled pages can ask for. Each maps onto one
-//! backend request, or onto a fixed local action (open the log, start the
-//! backend). Nothing takes a path, key or command line from JavaScript
-//! except the Quickshell shell file the user picks, which the backend
-//! validates before touching it.
+//! The only operations the bundled pages can ask for. Protocol actions go
+//! through [`control_request`], which rejects raw filesystem/subscription
+//! requests from JavaScript and handles offline settings via
+//! [`edge_control::SettingsStore`]. Local desktop operations (file dialogs,
+//! QR rendering, opening logs/received files, window management, starting the
+//! backend) remain explicit commands here.
 
 use std::{path::PathBuf, sync::Arc};
 
-use edge_common::AppConfig;
 use edge_control::{
-    SettingsDraft,
-    protocol::{
-        AudioTarget, Controller, ErrorKind, PhoneGrant, PhoneMediaAction, PhonePairingOffer,
-        Reply, Request, SettingsView, TransferAction,
-    },
+    SettingsStore,
+    protocol::{ErrorKind, PhonePairingOffer, Reply, Request},
 };
 use serde::Serialize;
 use tauri::State;
@@ -28,11 +25,69 @@ fn unexpected(reply: Reply) -> UiError {
     )
 }
 
-async fn done(backend: &Backend, request: Request) -> Result<()> {
-    match backend.request(request).await? {
-        Reply::Done => Ok(()),
-        other => Err(unexpected(other)),
+fn offline_path(offline_config: Option<PathBuf>) -> Result<PathBuf> {
+    offline_config.ok_or_else(|| {
+        UiError::new(
+            ErrorKind::Unavailable,
+            "start the backend once so hyprKvm knows which settings file it uses",
+        )
+    })
+}
+
+/// Validates and dispatches one control protocol request, falling back to
+/// [`SettingsStore`] for offline settings operations.
+async fn dispatch_control<F, Fut>(
+    connected: bool,
+    offline_config: Option<PathBuf>,
+    request: Request,
+    send_online: F,
+) -> Result<Reply>
+where
+    F: FnOnce(Request) -> Fut,
+    Fut: std::future::Future<Output = Result<Reply>>,
+{
+    // Pages never subscribe directly (Backend owns the single subscription)
+    // and never pass arbitrary filesystem paths to SendFilesToPhone.
+    if matches!(
+        request,
+        Request::Subscribe | Request::SendFilesToPhone { .. }
+    ) {
+        return Err(UiError::new(
+            ErrorKind::BadRequest,
+            "this request is not allowed from the UI directly",
+        ));
     }
+    if !connected {
+        match request {
+            Request::Settings => {
+                let store = SettingsStore::new(offline_path(offline_config)?, cfg!(windows));
+                let view = store.load().await?;
+                return Ok(Reply::Settings(Box::new(view)));
+            }
+            Request::ValidateSettings { draft } => {
+                let store = SettingsStore::new(offline_path(offline_config)?, cfg!(windows));
+                let errors = store.validate(&draft, None).await?;
+                return Ok(Reply::Validation { errors });
+            }
+            Request::SaveSettings { draft, base } => {
+                let store = SettingsStore::new(offline_path(offline_config)?, cfg!(windows));
+                store.save(&draft, &base, None).await?;
+                return Ok(Reply::Saved { restarting: false });
+            }
+            _ => {}
+        }
+    }
+    send_online(request).await
+}
+
+#[tauri::command]
+pub async fn control_request(
+    backend: State<'_, Arc<Backend>>,
+    request: Request,
+) -> Result<Reply> {
+    let connected = backend.is_connected();
+    let offline = backend.offline_config();
+    dispatch_control(connected, offline, request, |req| backend.request(req)).await
 }
 
 #[tauri::command]
@@ -40,42 +95,11 @@ pub fn ui_state(backend: State<'_, Arc<Backend>>) -> UiState {
     backend.state()
 }
 
-#[tauri::command]
-pub async fn set_input_forwarding(backend: State<'_, Arc<Backend>>, enabled: bool) -> Result<()> {
-    done(&backend, Request::SetInputForwarding { enabled }).await
-}
-
-#[tauri::command]
-pub async fn set_controller(
-    backend: State<'_, Arc<Backend>>,
-    controller: Controller,
-) -> Result<()> {
-    done(&backend, Request::SetController { controller }).await
-}
-
-#[tauri::command]
-pub async fn set_audio(backend: State<'_, Arc<Backend>>, target: AudioTarget) -> Result<()> {
-    done(&backend, Request::SetAudio { target }).await
-}
-
-#[tauri::command]
-pub async fn disconnect_peer(backend: State<'_, Arc<Backend>>) -> Result<()> {
-    done(&backend, Request::Disconnect).await
-}
-
-#[tauri::command]
-pub async fn reconnect_peer(backend: State<'_, Arc<Backend>>) -> Result<()> {
-    done(&backend, Request::Reconnect).await
-}
-
-#[tauri::command]
-pub async fn arm_computer_pairing(backend: State<'_, Arc<Backend>>) -> Result<()> {
-    done(&backend, Request::ArmComputerPairing).await
-}
-
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PairingCode {
     pub uri: String,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub expires_in_secs: u64,
     /// The link as an SVG QR code, drawn here so the page needs no library.
     pub qr_svg: String,
@@ -106,209 +130,6 @@ fn qr_svg(data: &str) -> Result<String> {
         .dark_color(svg::Color("#111111"))
         .light_color(svg::Color("#ffffff"))
         .build())
-}
-
-#[tauri::command]
-pub async fn cancel_phone_pairing(backend: State<'_, Arc<Backend>>) -> Result<()> {
-    done(&backend, Request::CancelPhonePairing).await
-}
-
-#[tauri::command]
-pub async fn unpair_phone(backend: State<'_, Arc<Backend>>, name: String) -> Result<()> {
-    done(&backend, Request::UnpairPhone { name }).await
-}
-
-/// The persisted settings. While the backend is down this reads the file
-/// it last used, so settings stay editable.
-#[tauri::command]
-pub async fn load_settings(backend: State<'_, Arc<Backend>>) -> Result<SettingsView> {
-    if backend.is_connected() {
-        return match backend.request(Request::Settings).await? {
-            Reply::Settings(view) => Ok(*view),
-            other => Err(unexpected(other)),
-        };
-    }
-    let path = offline_path(&backend)?;
-    let config = load_config(&path).await?;
-    Ok(SettingsView {
-        draft: SettingsDraft::from_config(&config),
-        config_path: path,
-        connector_only: cfg!(windows),
-        local_address: edge_common::local_ip_toward(&config.peer.host).map(|ip| ip.to_string()),
-        audio_buffers_ms: edge_control::AUDIO_BUFFERS_MS.to_vec(),
-    })
-}
-
-fn offline_path(backend: &Backend) -> Result<PathBuf> {
-    backend.offline_config().ok_or_else(|| {
-        UiError::new(
-            ErrorKind::Unavailable,
-            "start the backend once so hyprKvm knows which settings file it uses",
-        )
-    })
-}
-
-async fn load_config(path: &std::path::Path) -> Result<AppConfig> {
-    AppConfig::load(path).await.map_err(|e| {
-        UiError::new(
-            ErrorKind::Failed,
-            format!("couldn't read {}: {e}", path.display()),
-        )
-    })
-}
-
-#[tauri::command]
-pub async fn validate_settings(
-    backend: State<'_, Arc<Backend>>,
-    draft: SettingsDraft,
-) -> Result<Vec<edge_control::FieldError>> {
-    if backend.is_connected() {
-        return match backend.request(Request::ValidateSettings { draft }).await? {
-            Reply::Validation { errors } => Ok(errors),
-            other => Err(unexpected(other)),
-        };
-    }
-    let config = load_config(&offline_path(&backend)?).await?;
-    Ok(draft.validate(cfg!(windows), &config.notifications, None))
-}
-
-#[derive(Debug, Serialize)]
-pub struct SaveOutcome {
-    /// The backend is restarting to apply them.
-    pub restarting: bool,
-}
-
-#[tauri::command]
-pub async fn save_settings(
-    backend: State<'_, Arc<Backend>>,
-    draft: SettingsDraft,
-    base: SettingsDraft,
-) -> Result<SaveOutcome> {
-    if backend.is_connected() {
-        return match backend
-            .request(Request::SaveSettings { draft, base })
-            .await?
-        {
-            Reply::Saved { restarting } => Ok(SaveOutcome { restarting }),
-            other => Err(unexpected(other)),
-        };
-    }
-    // Nothing is running, so the next start picks these up.
-    let path = offline_path(&backend)?;
-    let config = load_config(&path).await?;
-    if SettingsDraft::from_config(&config) != base {
-        return Err(UiError::new(
-            ErrorKind::Conflict,
-            "the settings file changed since this page loaded; reload and try again",
-        ));
-    }
-    let errors = draft.validate(cfg!(windows), &config.notifications, None);
-    if !errors.is_empty() {
-        return Err(edge_control::protocol::ControlError::invalid(errors).into());
-    }
-    let updated = draft
-        .apply(&config, cfg!(windows))
-        .map_err(|e| UiError::new(ErrorKind::Invalid, format!("{e:#}")))?;
-    updated
-        .save(&path)
-        .await
-        .map_err(|e| UiError::new(ErrorKind::Failed, format!("couldn't save: {e}")))?;
-    Ok(SaveOutcome { restarting: false })
-}
-
-#[tauri::command]
-pub async fn get_autostart(backend: State<'_, Arc<Backend>>) -> Result<Option<bool>> {
-    match backend.request(Request::Autostart).await? {
-        Reply::Autostart { enabled } => Ok(enabled),
-        other => Err(unexpected(other)),
-    }
-}
-
-#[tauri::command]
-pub async fn set_autostart(backend: State<'_, Arc<Backend>>, enabled: bool) -> Result<()> {
-    done(&backend, Request::SetAutostart { enabled }).await
-}
-
-#[tauri::command]
-pub async fn get_notifications(
-    backend: State<'_, Arc<Backend>>,
-) -> Result<Option<edge_control::NotificationSetup>> {
-    match backend.request(Request::Notifications).await? {
-        Reply::Notifications { setup } => Ok(setup.map(|setup| *setup)),
-        other => Err(unexpected(other)),
-    }
-}
-
-#[tauri::command]
-pub async fn install_notification_bridge(
-    backend: State<'_, Arc<Backend>>,
-    shell_path: PathBuf,
-) -> Result<String> {
-    match backend
-        .request(Request::InstallNotificationBridge { shell_path })
-        .await?
-    {
-        Reply::Message { text } => Ok(text),
-        other => Err(unexpected(other)),
-    }
-}
-
-/// Sends this computer's clipboard to a phone; returns what happened.
-#[tauri::command]
-pub async fn send_clipboard_to_phone(
-    backend: State<'_, Arc<Backend>>,
-    fingerprint: String,
-) -> Result<String> {
-    match backend
-        .request(Request::SendClipboardToPhone { fingerprint })
-        .await?
-    {
-        Reply::Message { text } => Ok(text),
-        other => Err(unexpected(other)),
-    }
-}
-
-#[tauri::command]
-pub async fn stop_phone_view(backend: State<'_, Arc<Backend>>, fingerprint: String) -> Result<()> {
-    done(&backend, Request::StopPhoneView { fingerprint }).await
-}
-
-/// Plays, pauses or skips one of a connected phone's media players.
-#[tauri::command]
-pub async fn phone_media_command(
-    backend: State<'_, Arc<Backend>>,
-    fingerprint: String,
-    player_id: u64,
-    action: PhoneMediaAction,
-) -> Result<()> {
-    done(
-        &backend,
-        Request::PhoneMediaCommand {
-            fingerprint,
-            player_id,
-            action,
-        },
-    )
-    .await
-}
-
-/// Allows or stops media control or file transfer for a connected phone.
-#[tauri::command]
-pub async fn set_phone_grant(
-    backend: State<'_, Arc<Backend>>,
-    fingerprint: String,
-    grant: PhoneGrant,
-    enabled: bool,
-) -> Result<()> {
-    done(
-        &backend,
-        Request::SetPhoneGrant {
-            fingerprint,
-            grant,
-            enabled,
-        },
-    )
-    .await
 }
 
 /// Picks files with the desktop's chooser and queues them for a phone.
@@ -353,21 +174,6 @@ pub async fn choose_download_folder(window: tauri::WebviewWindow) -> Result<Opti
         .pick_folder()
         .await;
     Ok(picked.map(|folder| folder.path().display().to_string()))
-}
-
-#[tauri::command]
-pub async fn transfer_action(
-    backend: State<'_, Arc<Backend>>,
-    id: String,
-    action: TransferAction,
-) -> Result<()> {
-    done(&backend, Request::TransferAction { id, action }).await
-}
-
-/// Accept files from phones without asking; applies at once, no restart.
-#[tauri::command]
-pub async fn set_files_auto_accept(backend: State<'_, Arc<Backend>>, enabled: bool) -> Result<()> {
-    done(&backend, Request::SetFilesAutoAccept { enabled }).await
 }
 
 /// Opens a received file (by its index in the transfer), or with no index
@@ -422,11 +228,6 @@ pub async fn diagnostics(backend: State<'_, Arc<Backend>>) -> Result<String> {
     }
 }
 
-#[tauri::command]
-pub async fn quit_backend(backend: State<'_, Arc<Backend>>) -> Result<()> {
-    done(&backend, Request::Quit).await
-}
-
 /// Starts the backend: through the user service when one is installed, so
 /// there's never a second copy beside it, otherwise the executable that sits
 /// next to this one.
@@ -455,4 +256,160 @@ pub async fn open_log(backend: State<'_, Arc<Backend>>) -> Result<()> {
 pub fn open_phone_pairing(app: tauri::AppHandle) -> Result<()> {
     crate::windows::open_pair_phone(&app)
         .map_err(|e| UiError::new(ErrorKind::Failed, format!("{e:#}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn unreachable_online(_: Request) -> Result<Reply> {
+        panic!("online sender should not be called")
+    }
+
+    #[tokio::test]
+    async fn control_request_rejects_disallowed_requests() {
+        for req in [
+            Request::Subscribe,
+            Request::SendFilesToPhone {
+                fingerprint: "fp".into(),
+                paths: vec![PathBuf::from("/etc/passwd")],
+            },
+        ] {
+            let err = dispatch_control(true, None, req, unreachable_online)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::BadRequest);
+        }
+    }
+
+    #[tokio::test]
+    async fn control_request_handles_offline_settings_via_settings_store() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "hyprkvm-ui-offline-settings-{}-{nanos}.toml",
+            std::process::id()
+        ));
+        edge_common::AppConfig::receiver_default()
+            .save(&path)
+            .await
+            .unwrap();
+
+        let Reply::Settings(view) =
+            dispatch_control(false, Some(path.clone()), Request::Settings, unreachable_online)
+                .await
+                .unwrap()
+        else {
+            panic!("expected Settings reply");
+        };
+
+        let mut updated = view.draft.clone();
+        updated.device_name = "Offline Edit".into();
+
+        let Reply::Validation { errors } = dispatch_control(
+            false,
+            Some(path.clone()),
+            Request::ValidateSettings {
+                draft: updated.clone(),
+            },
+            unreachable_online,
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected Validation reply");
+        };
+        assert!(errors.is_empty());
+
+        let Reply::Saved { restarting } = dispatch_control(
+            false,
+            Some(path.clone()),
+            Request::SaveSettings {
+                draft: updated,
+                base: view.draft,
+            },
+            unreachable_online,
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected Saved reply");
+        };
+        assert!(!restarting);
+
+        let reloaded = edge_common::AppConfig::load(&path).await.unwrap();
+        assert_eq!(reloaded.device_name, "Offline Edit");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Generates or verifies `apps/hyprkvm-ui/src/lib/types.gen.ts` from the
+    /// Rust control protocol and UI types. Run with `UPDATE_TS=1` to update.
+    #[cfg(feature = "ts")]
+    #[test]
+    fn typescript_bindings_match_rust_types() {
+        use ts_rs::TS;
+        let cfg = ts_rs::Config::default();
+
+        let decls = [
+            edge_common::PeerPosition::decl(&cfg),
+            edge_common::GameCompatibilityMode::decl(&cfg),
+            edge_common::AudioRoutePreference::decl(&cfg),
+            edge_common::NotificationConfig::decl(&cfg),
+            edge_control::ClipboardMode::decl(&cfg),
+            edge_control::FieldError::decl(&cfg),
+            edge_control::SettingsDraft::decl(&cfg),
+            edge_control::NotificationComputer::decl(&cfg),
+            edge_control::NotificationSetup::decl(&cfg),
+            edge_control::protocol::LinkState::decl(&cfg),
+            edge_control::protocol::Controller::decl(&cfg),
+            edge_control::protocol::AudioTarget::decl(&cfg),
+            edge_control::protocol::AudioState::decl(&cfg),
+            edge_control::protocol::Capabilities::decl(&cfg),
+            edge_control::protocol::Diagnostic::decl(&cfg),
+            edge_control::protocol::Hello::decl(&cfg),
+            edge_control::protocol::PhoneMediaAction::decl(&cfg),
+            edge_control::protocol::PhoneNowPlaying::decl(&cfg),
+            edge_control::protocol::PhoneState::decl(&cfg),
+            edge_control::protocol::DeviceKind::decl(&cfg),
+            edge_control::protocol::PeerGrant::decl(&cfg),
+            edge_control::protocol::DeviceGrants::decl(&cfg),
+            edge_control::protocol::PhoneGrant::decl(&cfg),
+            edge_control::protocol::TransferAction::decl(&cfg),
+            edge_control::protocol::FileTransfer::decl(&cfg),
+            edge_control::protocol::PhonePairingOffer::decl(&cfg),
+            edge_control::protocol::PhonePairingUpdate::decl(&cfg),
+            edge_control::protocol::SettingsView::decl(&cfg),
+            edge_control::protocol::Snapshot::decl(&cfg),
+            edge_control::protocol::ErrorKind::decl(&cfg),
+            edge_control::protocol::Request::decl(&cfg),
+            edge_control::protocol::Reply::decl(&cfg),
+            crate::backend::Connection::decl(&cfg),
+            crate::backend::UiState::decl(&cfg),
+            crate::backend::UiError::decl(&cfg),
+            PairingCode::decl(&cfg),
+        ];
+
+        let mut out = String::from(
+            "// Generated by `UPDATE_TS=1 cargo test --manifest-path apps/hyprkvm-ui/src-tauri/Cargo.toml --features ts typescript_bindings_match_rust_types`.\n// Do not edit by hand; edit the Rust definitions in edge-common, edge-control, or hyprkvm-ui/src-tauri.\n\n",
+        );
+        for decl in decls {
+            out.push_str("export ");
+            out.push_str(&decl);
+            out.push_str("\n\n");
+        }
+
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/lib/types.gen.ts");
+        if std::env::var_os("UPDATE_TS").is_some() || !target.exists() {
+            std::fs::write(&target, &out).unwrap();
+        } else {
+            let existing = std::fs::read_to_string(&target).unwrap();
+            assert_eq!(
+                existing, out,
+                "apps/hyprkvm-ui/src/lib/types.gen.ts is out of date; re-run with UPDATE_TS=1"
+            );
+        }
+    }
 }

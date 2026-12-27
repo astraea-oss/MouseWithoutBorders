@@ -16,6 +16,10 @@ path = "src/main.rs"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+default = []
+ts = ["dep:ts-rs", "edge-common/ts", "edge-control/ts"]
+
 [dependencies]
 anyhow = "1"
 edge-common = { path = "../../../crates/edge-common" }
@@ -29,6 +33,7 @@ serde_json = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-single-instance = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "process"] }
+ts-rs = { version = "12", optional = true }
 
 [profile.release]
 codegen-units = 1

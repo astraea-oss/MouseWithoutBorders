@@ -1,6 +1,6 @@
 // The backend as the pages see it: connection state, the latest snapshot,
-// and explicit actions. Every action goes through a Tauri command; pages
-// never talk to the backend or the filesystem directly.
+// and explicit actions. Protocol actions route through one `control_request`
+// Tauri command; desktop-local operations use their dedicated commands.
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -12,12 +12,14 @@ import type {
   FileTransfer,
   NotificationSetup,
   PairingCode,
+  PhoneGrant,
+  PhoneMediaAction,
   PhonePairingUpdate,
+  Reply,
+  Request,
   SettingsDraft,
   SettingsView,
   Snapshot,
-  PhoneGrant,
-  PhoneMediaAction,
   TransferAction,
   UiError,
   UiState
@@ -73,43 +75,67 @@ export function asError(error: unknown): UiError {
   return { kind: 'failed', message: String(error) };
 }
 
+async function controlRequest<T extends Reply['type']>(
+  request: Request,
+  expected: T
+): Promise<Extract<Reply, { type: T }>> {
+  const reply = await invoke<Reply>('control_request', { request });
+  if (reply.type !== expected) {
+    throw { kind: 'failed', message: `unexpected reply from the backend: ${reply.type}` } satisfies UiError;
+  }
+  return reply as Extract<Reply, { type: T }>;
+}
+
+async function controlDone(request: Request): Promise<void> {
+  await controlRequest(request, 'done');
+}
+
 export const actions = {
-  setInputForwarding: (enabled: boolean) => invoke<void>('set_input_forwarding', { enabled }),
-  setController: (controller: Controller) => invoke<void>('set_controller', { controller }),
-  setAudio: (target: AudioTarget) => invoke<void>('set_audio', { target }),
-  disconnect: () => invoke<void>('disconnect_peer'),
-  reconnect: () => invoke<void>('reconnect_peer'),
-  armComputerPairing: () => invoke<void>('arm_computer_pairing'),
+  setInputForwarding: (enabled: boolean) => controlDone({ type: 'set_input_forwarding', enabled }),
+  setController: (controller: Controller) => controlDone({ type: 'set_controller', controller }),
+  setAudio: (target: AudioTarget) => controlDone({ type: 'set_audio', target }),
+  disconnect: () => controlDone({ type: 'disconnect' }),
+  reconnect: () => controlDone({ type: 'reconnect' }),
+  armComputerPairing: () => controlDone({ type: 'arm_computer_pairing' }),
   startPhonePairing: () => invoke<PairingCode>('start_phone_pairing'),
-  cancelPhonePairing: () => invoke<void>('cancel_phone_pairing'),
-  unpairPhone: (name: string) => invoke<void>('unpair_phone', { name }),
-  loadSettings: () => invoke<SettingsView>('load_settings'),
-  validateSettings: (draft: SettingsDraft) => invoke<FieldError[]>('validate_settings', { draft }),
-  saveSettings: (draft: SettingsDraft, base: SettingsDraft) =>
-    invoke<{ restarting: boolean }>('save_settings', { draft, base }),
-  getAutostart: () => invoke<boolean | null>('get_autostart'),
-  setAutostart: (enabled: boolean) => invoke<void>('set_autostart', { enabled }),
-  getNotifications: () => invoke<NotificationSetup | null>('get_notifications'),
-  installNotificationBridge: (shellPath: string) =>
-    invoke<string>('install_notification_bridge', { shellPath }),
+  cancelPhonePairing: () => controlDone({ type: 'cancel_phone_pairing' }),
+  unpairPhone: (name: string) => controlDone({ type: 'unpair_phone', name }),
+  loadSettings: async (): Promise<SettingsView> => {
+    const { type: _, ...view } = await controlRequest({ type: 'settings' }, 'settings');
+    return view;
+  },
+  validateSettings: async (draft: SettingsDraft): Promise<FieldError[]> =>
+    (await controlRequest({ type: 'validate_settings', draft }, 'validation')).errors,
+  saveSettings: async (draft: SettingsDraft, base: SettingsDraft): Promise<{ restarting: boolean }> => ({
+    restarting: (await controlRequest({ type: 'save_settings', draft, base }, 'saved')).restarting
+  }),
+  getAutostart: async (): Promise<boolean | null> =>
+    (await controlRequest({ type: 'autostart' }, 'autostart')).enabled,
+  setAutostart: (enabled: boolean) => controlDone({ type: 'set_autostart', enabled }),
+  getNotifications: async (): Promise<NotificationSetup | null> =>
+    (await controlRequest({ type: 'notifications' }, 'notifications')).setup,
+  installNotificationBridge: async (shellPath: string): Promise<string> =>
+    (await controlRequest({ type: 'install_notification_bridge', shell_path: shellPath }, 'message')).text,
   diagnostics: () => invoke<string>('diagnostics'),
-  quitBackend: () => invoke<void>('quit_backend'),
+  quitBackend: () => controlDone({ type: 'quit' }),
   startBackend: () => invoke<string>('start_backend'),
   openLog: () => invoke<void>('open_log'),
   openPhonePairing: () => invoke<void>('open_phone_pairing'),
-  sendClipboardToPhone: (fingerprint: string) => invoke<string>('send_clipboard_to_phone', { fingerprint }),
-  stopPhoneView: (fingerprint: string) => invoke<void>('stop_phone_view', { fingerprint }),
+  sendClipboardToPhone: async (fingerprint: string): Promise<string> =>
+    (await controlRequest({ type: 'send_clipboard_to_phone', fingerprint }, 'message')).text,
+  stopPhoneView: (fingerprint: string) => controlDone({ type: 'stop_phone_view', fingerprint }),
   phoneMedia: (fingerprint: string, playerId: number, action: PhoneMediaAction) =>
-    invoke<void>('phone_media_command', { fingerprint, playerId, action }),
+    controlDone({ type: 'phone_media_command', fingerprint, player_id: playerId, action }),
   /** Live and saved; turning one off stops it on the phone first. */
   setPhoneGrant: (fingerprint: string, grant: PhoneGrant, enabled: boolean) =>
-    invoke<void>('set_phone_grant', { fingerprint, grant, enabled }),
+    controlDone({ type: 'set_phone_grant', fingerprint, grant, enabled }),
   /** Opens the desktop's file chooser; null if it was cancelled. */
   sendFilesToPhone: (fingerprint: string, name: string) =>
     invoke<string | null>('send_files_to_phone', { fingerprint, name }),
   chooseDownloadFolder: () => invoke<string | null>('choose_download_folder'),
-  transferAction: (id: string, action: TransferAction) => invoke<void>('transfer_action', { id, action }),
-  setFilesAutoAccept: (enabled: boolean) => invoke<void>('set_files_auto_accept', { enabled }),
+  transferAction: (id: string, action: TransferAction) =>
+    controlDone({ type: 'transfer_action', id, action }),
+  setFilesAutoAccept: (enabled: boolean) => controlDone({ type: 'set_files_auto_accept', enabled }),
   /** A received file by index, or the folder with no index. */
   openReceived: (id: string, index?: number) => invoke<void>('open_received', { id, index: index ?? null }),
   closeFilesPopup: () => invoke<void>('close_files_popup')
