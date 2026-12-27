@@ -3,8 +3,9 @@
 //!
 //! `ReceiverHub` is the sole owner of live computer-link state, paired and
 //! connected phone inventory, audio route exclusivity, and Remote Input Busy
-//! tracking. The optional D-Bus tray, control socket server, and session loops
-//! are adapters at its seam, so `--no-tray` runs with identical capabilities.
+//! tracking. The optional D-Bus tray, Control Endpoint server, and session
+//! loops are adapters at its seam, so `--no-tray` runs with identical
+//! capabilities.
 
 use std::{
     path::PathBuf,
@@ -826,15 +827,18 @@ fn mutate_inner(inner: &Inner, f: impl FnOnce(&mut HubState)) {
     next.revision = state.revision;
     *latest = next.clone();
     drop(latest);
-    drop(state);
+    // Publish while still holding `state` so concurrent mutations cannot
+    // deliver snapshots out of revision order, and use `send_replace` so
+    // headless mode (0 subscribers) still stores the latest snapshot.
     if let Some(tx) = inner
         .watch_tx
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .as_ref()
     {
-        let _ = tx.send(next);
+        let _ = tx.send_replace(next);
     }
+    drop(state);
 }
 
 fn spawn_live_updates(weak: Weak<Inner>) {
@@ -1025,5 +1029,20 @@ mod tests {
         let mut rx = hub.subscribe();
         hub.shutdown();
         assert!(rx.changed().await.is_err());
+    }
+
+    #[test]
+    fn headless_subscription_sees_mutations_made_before_first_subscriber() {
+        let (hub, _) = test_hub();
+        // Zero subscribers exist while mutations happen (headless --no-tray mode).
+        hub.connected("Main PC".into());
+        hub.input_activity(true);
+
+        let rx = hub.subscribe();
+        let snap = rx.borrow().clone();
+        assert_eq!(snap.state, LinkState::Connected);
+        assert_eq!(snap.peer_name.as_deref(), Some("Main PC"));
+        assert!(snap.remote_input_active);
+        assert_eq!(snap.revision, hub.snapshot().revision);
     }
 }

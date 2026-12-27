@@ -222,22 +222,23 @@ impl FilesHub {
     }
 
     pub fn update(&self, view: TransferView) {
-        let list = {
-            let mut clock = self.inner.clock.lock().expect("clock");
-            *clock += 1;
-            let mut transfers = self.inner.transfers.lock().expect("transfers");
-            transfers.insert(view.id, (*clock, view));
-            while transfers.len() > KEPT {
-                let oldest = transfers
-                    .iter()
-                    .min_by_key(|(_, (when, _))| *when)
-                    .map(|(id, _)| *id)
-                    .expect("not empty");
-                transfers.remove(&oldest);
-            }
-            sorted_transfers(&transfers)
-        };
-        let _ = self.inner.watch.send(list);
+        let mut clock = self.inner.clock.lock().expect("clock");
+        *clock += 1;
+        let mut transfers = self.inner.transfers.lock().expect("transfers");
+        transfers.insert(view.id, (*clock, view));
+        while transfers.len() > KEPT {
+            let oldest = transfers
+                .iter()
+                .min_by_key(|(_, (when, _))| *when)
+                .map(|(id, _)| *id)
+                .expect("not empty");
+            transfers.remove(&oldest);
+        }
+        let list = sorted_transfers(&transfers);
+        // Publish while holding the transfers lock so concurrent updates
+        // cannot overtake each other, and use `send_replace` so headless
+        // runs with 0 subscribers still store the latest transfer list.
+        let _ = self.inner.watch.send_replace(list);
     }
 
     /// Changes one transfer's view in place.

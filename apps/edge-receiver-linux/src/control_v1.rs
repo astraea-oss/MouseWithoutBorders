@@ -1,5 +1,5 @@
 //! The framed control protocol (`edge_control::protocol`) on the receiver's
-//! control socket, shared by hyprKvm, the CLI subcommands, and the legacy
+//! Control Endpoint, shared by hyprKvm, the CLI subcommands, and the legacy
 //! settings windows.
 //!
 //! The receiver stays the only owner of sessions, pins and the config file.
@@ -292,8 +292,10 @@ fn grant_outcome(
         Ok(Ok(GrantOutcome::Ok { warning })) => {
             if let Some(warning) = warning {
                 tracing::warn!(%warning, "{device_label} grant changed");
+                Ok((Outcome::Ok(Reply::Message { text: warning }), After::Nothing))
+            } else {
+                Ok(done())
             }
-            Ok(done())
         }
         Ok(Ok(GrantOutcome::RevokedNotSaved(why))) => Err(error(
             ErrorKind::Failed,
@@ -324,6 +326,13 @@ fn done() -> (Outcome, After) {
 }
 
 impl Connection {
+    fn send_phone_request(&self, request: PhoneRequest) -> Result<(), Outcome> {
+        self.context
+            .requests
+            .send(request)
+            .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))
+    }
+
     async fn handle(&mut self, request: Request) -> (Outcome, After) {
         match self.try_handle(request).await {
             Ok(result) => result,
@@ -379,13 +388,10 @@ impl Connection {
                 self.close_pairing();
                 let (reply, offer) = oneshot::channel();
                 let (paired_tx, paired) = oneshot::channel();
-                self.context
-                    .requests
-                    .send(PhoneRequest::OpenPairing {
-                        reply,
-                        paired: paired_tx,
-                    })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::OpenPairing {
+                    reply,
+                    paired: paired_tx,
+                })?;
                 let PairingOffer { uri, expires_in } = offer
                     .await
                     .map_err(|_| error(ErrorKind::Failed, "phone pairing didn't open"))?;
@@ -407,13 +413,10 @@ impl Connection {
             }
             Request::UnpairPhone { name } => {
                 let (reply, result) = oneshot::channel();
-                self.context
-                    .requests
-                    .send(PhoneRequest::Unpair {
-                        name: name.clone(),
-                        reply,
-                    })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::Unpair {
+                    name: name.clone(),
+                    reply,
+                })?;
                 match result.await {
                     Ok(Ok(true)) => done(),
                     Ok(Ok(false)) => {
@@ -511,10 +514,7 @@ impl Connection {
             }
             Request::SendClipboardToPhone { fingerprint } => {
                 let (reply, result) = oneshot::channel();
-                self.context
-                    .requests
-                    .send(PhoneRequest::SendClipboard { fingerprint, reply })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::SendClipboard { fingerprint, reply })?;
                 match time::timeout(PHONE_SEND_TIMEOUT, result).await {
                     Ok(Ok(Ok(text))) => (Outcome::Ok(Reply::Message { text }), After::Nothing),
                     Ok(Ok(Err(text))) => return Err(error(ErrorKind::Failed, text)),
@@ -527,10 +527,7 @@ impl Connection {
                 }
             }
             Request::StopPhoneView { fingerprint } => {
-                self.context
-                    .requests
-                    .send(PhoneRequest::StopView { fingerprint })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::StopView { fingerprint })?;
                 done()
             }
             Request::PhoneMediaCommand {
@@ -545,14 +542,11 @@ impl Connection {
                     PhoneMediaAction::Next => MediaCommandKind::Next,
                     PhoneMediaAction::Previous => MediaCommandKind::Previous,
                 };
-                self.context
-                    .requests
-                    .send(PhoneRequest::PlayerCommand {
-                        fingerprint,
-                        player_id,
-                        command,
-                    })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::PlayerCommand {
+                    fingerprint,
+                    player_id,
+                    command,
+                })?;
                 done()
             }
             Request::DeviceGrants { kind, target } => {
@@ -567,10 +561,7 @@ impl Connection {
                         reply,
                     },
                 };
-                self.context
-                    .requests
-                    .send(req)
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(req)?;
                 match time::timeout(PHONE_LIST_TIMEOUT, grants).await {
                     Ok(Ok(Some(found))) => (
                         Outcome::Ok(Reply::DeviceGrants(DeviceGrants {
@@ -601,16 +592,13 @@ impl Connection {
                 enabled,
             } => {
                 let (reply, result) = oneshot::channel();
-                self.context
-                    .requests
-                    .send(PhoneRequest::SetGrant {
-                        target: fingerprint.clone(),
-                        expected: Some(fingerprint),
-                        grant: grant_name(grant).to_string(),
-                        enabled,
-                        reply,
-                    })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::SetGrant {
+                    target: fingerprint.clone(),
+                    expected: Some(fingerprint),
+                    grant: grant_name(grant).to_string(),
+                    enabled,
+                    reply,
+                })?;
                 grant_outcome(time::timeout(PHONE_GRANT_TIMEOUT, result).await, "phone")?
             }
             Request::SetPeerGrant {
@@ -619,16 +607,13 @@ impl Connection {
                 enabled,
             } => {
                 let (reply, result) = oneshot::channel();
-                self.context
-                    .requests
-                    .send(PhoneRequest::SetPeerGrant {
-                        target: fingerprint.clone(),
-                        expected: Some(fingerprint),
-                        grant: peer_grant_name(grant).to_string(),
-                        enabled,
-                        reply,
-                    })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::SetPeerGrant {
+                    target: fingerprint.clone(),
+                    expected: Some(fingerprint),
+                    grant: peer_grant_name(grant).to_string(),
+                    enabled,
+                    reply,
+                })?;
                 grant_outcome(time::timeout(PHONE_GRANT_TIMEOUT, result).await, "computer")?
             }
             Request::Transfers => {
@@ -638,14 +623,11 @@ impl Connection {
             Request::SendFilesToPhone { fingerprint, paths } => {
                 let count = paths.len();
                 let (reply, result) = oneshot::channel();
-                self.context
-                    .requests
-                    .send(PhoneRequest::SendFiles {
-                        device: fingerprint,
-                        paths,
-                        reply,
-                    })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::SendFiles {
+                    device: fingerprint,
+                    paths,
+                    reply,
+                })?;
                 match result.await {
                     Ok(Ok(id)) => {
                         let message = if count == 1 {
@@ -671,10 +653,7 @@ impl Connection {
                     TransferAction::Decline => FilesAction::Decline,
                     TransferAction::Cancel => FilesAction::Cancel,
                 };
-                self.context
-                    .requests
-                    .send(PhoneRequest::TransferAction { id, action, reply })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::TransferAction { id, action, reply })?;
                 match result.await {
                     Ok(Ok(())) => done(),
                     Ok(Err(message)) => return Err(error(ErrorKind::Unavailable, message)),
@@ -690,10 +669,7 @@ impl Connection {
                     .save(&self.context.config_path)
                     .await
                     .map_err(|e| error(ErrorKind::Failed, format!("couldn't save: {e}")))?;
-                self.context
-                    .requests
-                    .send(PhoneRequest::SetFilesAutoAccept { enabled })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::SetFilesAutoAccept { enabled })?;
                 append_portable_log(
                     &self.context.log_path,
                     format!("hyprKvm set auto-accept from phones to {enabled}"),

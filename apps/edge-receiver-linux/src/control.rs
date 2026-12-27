@@ -1,4 +1,4 @@
-//! Control socket listener and CLI subcommands for the running receiver.
+//! Control Endpoint listener and CLI subcommands for the running receiver.
 //!
 //! All local control callers (hyprKvm, CLI subcommands, and legacy egui
 //! windows) speak the framed `edge_control::protocol` over
@@ -299,7 +299,7 @@ async fn run_client_with(
             let parsed = parse_phone_grant(&grant)?;
             let found = show_grants(client, DeviceKind::Phone, &device).await?;
             let enabled = state == GrantState::On;
-            client
+            let reply = client
                 .request_with_timeout(
                     Request::SetPhoneGrant {
                         fingerprint: found.fingerprint,
@@ -309,6 +309,9 @@ async fn run_client_with(
                     Duration::from_secs(15),
                 )
                 .await?;
+            if let Reply::Message { text } = reply {
+                eprintln!("warning: {text}");
+            }
             println!(
                 "{grant} is now {} for {}.",
                 if enabled { "on" } else { "off" },
@@ -323,13 +326,16 @@ async fn run_client_with(
             let parsed = parse_peer_grant(&grant)?;
             let found = show_grants(client, DeviceKind::Peer, &device).await?;
             let enabled = state == GrantState::On;
-            client
+            let reply = client
                 .request(Request::SetPeerGrant {
                     fingerprint: found.fingerprint,
                     grant: parsed,
                     enabled,
                 })
                 .await?;
+            if let Reply::Message { text } = reply {
+                eprintln!("warning: {text}");
+            }
             println!(
                 "{grant} is now {} for {}.",
                 if enabled { "on" } else { "off" },
