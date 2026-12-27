@@ -1151,8 +1151,10 @@ pub(super) mod tests {
 
         // KVM takes over mid-drag -> proactive release_held() fires without waiting for next input!
         let releases_before = input_log.lock().unwrap().releases;
-        let mut busy = Snapshot::default();
-        busy.remote_input_active = true;
+        let busy = Snapshot {
+            remote_input_active: true,
+            ..Snapshot::default()
+        };
         snap_tx.send(busy).unwrap();
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;

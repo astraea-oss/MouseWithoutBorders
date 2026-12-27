@@ -43,7 +43,7 @@ pub(crate) struct WaylandClipboard {
 }
 
 impl WaylandClipboard {
-    pub fn new(config: ClipboardConfig) -> Arc<dyn LocalClipboard> {
+    pub fn shared(config: ClipboardConfig) -> Arc<dyn LocalClipboard> {
         Arc::new(Self { config })
     }
 }
@@ -212,7 +212,7 @@ impl ClipboardSession {
             max_text_bytes: config.clipboard.max_bytes,
         };
         Self::start(
-            WaylandClipboard::new(config.clipboard.clone()),
+            WaylandClipboard::shared(config.clipboard.clone()),
             changes,
             peer,
             policy,
