@@ -30,6 +30,15 @@ npx tauri dev          # Vite dev server + debug app
 npx tauri build --no-bundle
 ```
 
+TypeScript bindings in `src/lib/types.gen.ts` are generated from Rust via
+feature-gated `ts-rs`. Verify or regenerate them after editing shared types in
+`edge-common`, `edge-control`, or `src-tauri`:
+
+```sh
+cargo test --manifest-path src-tauri/Cargo.toml --features ts
+UPDATE_TS=1 cargo test --manifest-path src-tauri/Cargo.toml --features ts typescript_bindings_match_rust_types
+```
+
 After editing `packages/hypr-ui`, run `npm run ui:refresh` so the copied
 package is updated.
 

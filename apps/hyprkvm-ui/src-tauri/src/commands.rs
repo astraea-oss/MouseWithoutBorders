@@ -1,6 +1,6 @@
 //! The only operations the bundled pages can ask for. Protocol actions go
-//! through [`control_request`], which rejects raw filesystem/subscription
-//! requests from JavaScript and handles offline settings via
+//! through [`control_request`], which enforces an exhaustive allowlist of
+//! UI-permitted [`Request`] variants and handles offline settings via
 //! [`edge_control::SettingsStore`]. Local desktop operations (file dialogs,
 //! QR rendering, opening logs/received files, window management, starting the
 //! backend) remain explicit commands here.
