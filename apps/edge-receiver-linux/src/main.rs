@@ -16,10 +16,7 @@ use std::{
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use edge_audio::SessionSecrets;
-use edge_clipboard::{
-    ClipboardChangeTracker, ClipboardContentId, ClipboardError, ClipboardItem,
-    ClipboardPeerFeatures, IncomingClipboardTransfer, OutgoingClipboardTransfer, TransferLimits,
-};
+use edge_clipboard::ClipboardPeerFeatures;
 use edge_common::{
     AppConfig, AudioLocalPlayback, AudioRoutePreference, Role, default_state_dir,
     detect_primary_local_ip, init_tracing, portable_config_path,
@@ -32,12 +29,11 @@ use edge_geometry::local_restore_point;
 use edge_geometry::{Point, Rect, normalized_perpendicular};
 use edge_linux_input::{
     HyprCursorPosition, HyprlandVirtualInputBackend, LibeiBackend, UinputBackend,
-    hyprland_cursor_position, hyprland_screen_info, read_clipboard_item, read_clipboard_text,
-    write_clipboard_image, write_clipboard_text,
+    hyprland_cursor_position, hyprland_screen_info, read_clipboard_text,
 };
 use edge_protocol::{
     AUDIO_ROUTE_EXTENSION, AudioCodec, AudioControl, AudioStreamState, CLIPBOARD_IMAGE_EXTENSION,
-    CLIPBOARD_TEXT_CHUNKS_EXTENSION, ClipboardCancelReason, ClipboardEvent, ControlEvent, Edge,
+    CLIPBOARD_TEXT_CHUNKS_EXTENSION, ClipboardEvent, ControlEvent, Edge,
     Frame, HeartbeatPing, Hello, INITIAL_ROLE_EPOCH, INPUT_TOGGLE_EXTENSION, InputEvent,
     NodeCapability, OutputInfo, PAIRING_CONFIRMATION_EXTENSION, PROTOCOL_VERSION, PairingEvent,
     ReleaseReason, RemoteError, RoleEvent, ScreenInfo, decode_frame, encode_frame,
@@ -67,7 +63,7 @@ use tokio::{
 };
 
 use acceptor::{AcceptEvent, Acceptor, IncomingPeer};
-use clipboard_hub::{ClipboardChanges, ClipboardHub, PhoneOrigin};
+use clipboard_hub::{ClipboardChanges, ClipboardHub};
 use phone::{LocalHello, PhoneSessions};
 
 type TcpFrameReader = SecureFrameReader<ReadHalf<TcpStream>>;
@@ -87,6 +83,7 @@ static PHONE_PAIRING_PROCESS_OPEN: AtomicBool = AtomicBool::new(false);
 
 mod acceptor;
 mod clipboard_hub;
+mod clipboard_session;
 mod control;
 mod control_link;
 mod control_v1;
@@ -109,12 +106,10 @@ mod phone_pairing;
 mod phone_players;
 #[cfg(target_os = "linux")]
 mod phone_projection;
-mod phone_remote_udp;
-mod phone_remote_video;
-mod phone_remote_view;
 mod phone_window_focus;
 mod portal;
 mod receiver_hub;
+mod remote_view;
 mod systemd;
 mod tray;
 use receiver_hub::{AudioChoice, ControllerChoice, HubConfig, ReceiverCommand, ReceiverHub};
@@ -190,7 +185,7 @@ impl From<TestCaptureEdge> for Edge {
 
 fn main() -> Result<()> {
     // Changing the environment is only sound before other threads exist.
-    phone_remote_video::use_own_registry();
+    remote_view::use_own_registry();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -350,7 +345,7 @@ async fn run_main(receiver_log: PathBuf) -> Result<()> {
 
     // Probing video rebuilds GStreamer's plugin cache, which takes about a
     // second; do it now rather than when the first phone says hello.
-    tokio::task::spawn_blocking(phone_remote_video::available);
+    tokio::task::spawn_blocking(remote_view::video_available);
     let backend = ReceiverBackend::from_config(&config)?;
     run_node(
         config,
@@ -993,13 +988,15 @@ async fn run_linux_controller_session(
         send_linux_audio_offer(&mut writer, &audio_socket).await?;
     }
     let mut frame_rx = spawn_controller_reader(reader);
-    let mut clipboard_sync = ReceiverClipboardState::new(config, peer_clipboard)
-        .await?
-        .withholding_phone_content(config, clipboard_changes.as_ref());
-    let mut clipboard_read = BackgroundClipboardRead::default();
-    let mut clipboard_watcher = clipboard_changes;
-    let mut clipboard_send = time::interval(Duration::from_millis(2));
-    clipboard_send.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let clipboard_policy =
+        clipboard_session::ClipboardPolicy::for_pc(config, clipboard_changes.as_ref());
+    let mut clipboard = clipboard_session::ClipboardSession::start_wayland(
+        config,
+        clipboard_changes,
+        peer_clipboard,
+        clipboard_policy,
+    )
+    .await?;
     let liveness_config = LivenessConfig::default();
     let mut peer_liveness = LivenessTracker::new(liveness_config, tokio::time::Instant::now());
     let mut watchdog = time::interval(Duration::from_millis(250));
@@ -1015,8 +1012,10 @@ async fn run_linux_controller_session(
         loop {
             hub.input_activity(input_forwarding_enabled && !session_paused &&
                 if local_is_controller { input_active } else { input_epoch.accepts_input() });
-            if !session_paused && writer.bulk_is_due() && clipboard_sync.outgoing.is_some() {
-                clipboard_sync.send_next_image_frame(&mut writer).await?;
+            if writer.bulk_is_due()
+                && let Some(frame) = clipboard.next_due_chunk(session_paused)
+            {
+                write_secure_frame_writer(&mut writer, &frame).await?;
                 continue;
             }
 
@@ -1493,49 +1492,15 @@ async fn run_linux_controller_session(
                         Some(ReceiverCommand::ArmPairing) | None => {}
                     }
                 }
-                event = recv_clipboard_change(&mut clipboard_watcher) => {
-                    match event {
-                        ClipboardWatchEvent::Changed => {
-                            if !session_paused {
-                                clipboard_read.request(
-                                    &config.clipboard,
-                                    clipboard_sync.apply_generation,
-                                );
-                            }
-                        }
-                        ClipboardWatchEvent::Closed => {
-                            tracing::warn!("clipboard hub stopped; clipboard sync is off for this session");
-                            clipboard_watcher = None;
-                        }
+                outcome = clipboard.next_action(true, session_paused) => {
+                    if let Some(warning) = outcome.warning {
+                        tracing::warn!(%warning, "failed to synchronize changed Linux clipboard");
                     }
-                }
-                (read_generation, result) = clipboard_read.finished() => {
-                    let Some(result) = accept_background_clipboard_read(
-                        &mut clipboard_read,
-                        &config.clipboard,
-                        clipboard_sync.apply_generation,
-                        read_generation,
-                        result,
-                    ) else {
-                        continue;
-                    };
-                    if session_paused {
-                        continue;
+                    for frame in outcome.frames {
+                        write_secure_frame_writer(&mut writer, &frame).await?;
                     }
-                    let offered = match result {
-                        Ok(current) => {
-                            clipboard_sync.offer_item(config, &mut writer, current, false).await
-                        }
-                        Err(error) => Err(error),
-                    };
-                    match offered {
-                        Ok(true) => {
-                            hub.clipboard_event();
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            tracing::warn!(%error, "failed to synchronize changed Linux clipboard");
-                        }
+                    if outcome.activity {
+                        hub.clipboard_event();
                     }
                 }
                 control = return_watcher.next_release() => {
@@ -1587,9 +1552,14 @@ async fn run_linux_controller_session(
                             hub.peer_round_trip(heartbeat_ping.round_trip());
                         }
                         Frame::Clipboard(event) => {
-                            if !session_paused
-                                && clipboard_sync.handle_event(config, &mut writer, event).await?
-                            {
+                            let outcome = clipboard.handle_incoming(event, session_paused).await;
+                            if let Some(warning) = outcome.warning {
+                                tracing::warn!(%warning, "failed to synchronize peer clipboard");
+                            }
+                            for frame in outcome.frames {
+                                write_secure_frame_writer(&mut writer, &frame).await?;
+                            }
+                            if outcome.activity {
                                 hub.clipboard_event();
                             }
                         }
@@ -3691,24 +3661,6 @@ struct AudioStartResult {
     result: std::result::Result<(std::net::SocketAddr, edge_linux_audio::LinuxAudioSender), String>,
 }
 
-enum ClipboardWatchEvent {
-    Changed,
-    Closed,
-}
-
-async fn recv_clipboard_change(changes: &mut Option<ClipboardChanges>) -> ClipboardWatchEvent {
-    match changes {
-        Some(changes) => {
-            if changes.changed().await {
-                ClipboardWatchEvent::Changed
-            } else {
-                ClipboardWatchEvent::Closed
-            }
-        }
-        None => future::pending().await,
-    }
-}
-
 fn validate_controller_hello(hello: &Hello, noise_fingerprint: &str) -> Result<()> {
     if hello.protocol_version != PROTOCOL_VERSION {
         anyhow::bail!(
@@ -3806,13 +3758,15 @@ async fn handle_controller(
     let (reader, mut writer) = SecureFrameSession::new(session).split();
     let mut frame_rx = spawn_controller_reader(reader);
     let mut return_watcher = RemoteReturnWatcher::new(screen_info.clone());
-    let mut clipboard_sync = ReceiverClipboardState::new(config, controller_clipboard)
-        .await?
-        .withholding_phone_content(config, clipboard_changes.as_ref());
-    let mut clipboard_read = BackgroundClipboardRead::default();
-    let mut clipboard_send = time::interval(Duration::from_millis(2));
-    clipboard_send.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    let mut clipboard_watcher = clipboard_changes;
+    let clipboard_policy =
+        clipboard_session::ClipboardPolicy::for_pc(config, clipboard_changes.as_ref());
+    let mut clipboard = clipboard_session::ClipboardSession::start_wayland(
+        config,
+        clipboard_changes,
+        controller_clipboard,
+        clipboard_policy,
+    )
+    .await?;
     let mut audio_sender: Option<edge_linux_audio::LinuxAudioSender> = None;
     let mut audio_receiver: Option<edge_linux_audio::LinuxAudioReceiver> = None;
     let (audio_start_tx, mut audio_start_rx) = mpsc::unbounded_channel::<AudioStartResult>();
@@ -3855,20 +3809,12 @@ async fn handle_controller(
                     input_epoch.accepts_input()
                 },
         );
-        if !session_paused && writer.bulk_is_due() && clipboard_sync.outgoing.is_some() {
-            match clipboard_sync.send_next_image_frame(&mut writer).await {
-                Ok(true) => {
-                    tracing::info!("completed Linux clipboard image transfer to controller");
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "failed to send Linux clipboard image chunk");
-                    append_portable_log(
-                        log_path,
-                        format!("failed to send Linux clipboard image chunk: {error}"),
-                    );
-                    clipboard_sync.outgoing = None;
-                }
+        if writer.bulk_is_due()
+            && let Some(frame) = clipboard.next_due_chunk(session_paused)
+        {
+            if let Err(error) = write_secure_frame_writer(&mut writer, &frame).await {
+                tracing::warn!(%error, "failed to send Linux clipboard image chunk");
+                clipboard.clear_outgoing();
             }
             continue;
         }
@@ -4048,17 +3994,6 @@ async fn handle_controller(
                 }
             }
             _ = &mut heartbeat => {
-                if let Some(transfer_id) = clipboard_sync.incoming.expire_transfer_id() {
-                    tracing::warn!(transfer_id, "expired incomplete controller clipboard image");
-                    write_secure_frame_writer(
-                        &mut writer,
-                        &Frame::Clipboard(ClipboardEvent::ImageCancel {
-                            transfer_id,
-                            reason: ClipboardCancelReason::TimedOut,
-                        }),
-                    )
-                    .await?;
-                }
                 heartbeat_sequence += 1;
                 write_secure_frame_writer(
                     &mut writer,
@@ -4339,51 +4274,22 @@ async fn handle_controller(
                     }
                 }
             }
-            event = recv_clipboard_change(&mut clipboard_watcher) => {
-                match event {
-                    ClipboardWatchEvent::Changed => {
-                        if !session_paused {
-                            clipboard_read.request(
-                                &config.clipboard,
-                                clipboard_sync.apply_generation,
-                            );
-                        }
-                    }
-                    ClipboardWatchEvent::Closed => {
-                        tracing::warn!("clipboard hub stopped; clipboard sync is off for this session");
-                        append_portable_log(log_path, "clipboard hub stopped; clipboard sync is off for this session");
-                        clipboard_watcher = None;
+            outcome = clipboard.next_action(true, session_paused) => {
+                if let Some(warning) = outcome.warning {
+                    tracing::warn!(%warning, "failed to synchronize changed Linux clipboard");
+                    append_portable_log(log_path, format!("failed to synchronize changed Linux clipboard: {warning}"));
+                }
+                for frame in outcome.frames {
+                    if let Err(error) = write_secure_frame_writer(&mut writer, &frame).await {
+                        tracing::warn!(%error, "failed to send Linux clipboard frame");
+                        clipboard.clear_outgoing();
+                        break;
                     }
                 }
-            }
-            (read_generation, result) = clipboard_read.finished() => {
-                let Some(result) = accept_background_clipboard_read(
-                    &mut clipboard_read,
-                    &config.clipboard,
-                    clipboard_sync.apply_generation,
-                    read_generation,
-                    result,
-                ) else {
-                    continue;
-                };
-                if session_paused {
-                    continue;
-                }
-                let offered = match result {
-                    Ok(current) => clipboard_sync.offer_item(config, &mut writer, current, false).await,
-                    Err(error) => Err(error),
-                };
-                match offered {
-                    Ok(true) => {
-                        stats.clipboard = stats.clipboard.saturating_add(1);
-                        tracing::info!("sent changed Linux clipboard to controller");
-                        hub.clipboard_event();
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, "failed to synchronize changed Linux clipboard");
-                        append_portable_log(log_path, format!("failed to synchronize changed Linux clipboard: {error}"));
-                    }
+                if outcome.activity {
+                    stats.clipboard = stats.clipboard.saturating_add(1);
+                    tracing::info!("sent changed Linux clipboard to controller");
+                    hub.clipboard_event();
                 }
             }
             control = return_watcher.next_release() => {
@@ -4457,22 +4363,21 @@ async fn handle_controller(
                         hub.input_event();
                     }
                     Frame::Clipboard(event) => {
-                        if session_paused {
-                            continue;
+                        let outcome = clipboard.handle_incoming(event, session_paused).await;
+                        if let Some(warning) = outcome.warning {
+                            tracing::warn!(%warning, "failed to synchronize controller clipboard");
+                            append_portable_log(log_path, format!("failed to synchronize controller clipboard: {warning}"));
                         }
-                        match clipboard_sync.handle_event(config, &mut writer, event).await {
-                            Ok(true) => {
-                                stats.clipboard = stats.clipboard.saturating_add(1);
-                                hub.clipboard_event();
+                        for frame in outcome.frames {
+                            if let Err(error) = write_secure_frame_writer(&mut writer, &frame).await {
+                                tracing::warn!(%error, "failed to send controller clipboard reply");
+                                clipboard.clear_outgoing();
+                                break;
                             }
-                            Ok(false) => {}
-                            Err(error) => {
-                                tracing::warn!(%error, "failed to synchronize controller clipboard");
-                                append_portable_log(
-                                    log_path,
-                                    format!("failed to synchronize controller clipboard: {error}"),
-                                );
-                            }
+                        }
+                        if outcome.activity {
+                            stats.clipboard = stats.clipboard.saturating_add(1);
+                            hub.clipboard_event();
                         }
                     }
                     Frame::Heartbeat(heartbeat) => {
@@ -5145,447 +5050,10 @@ async fn handle_controller(
     anyhow::bail!("Linux receiver sessions are available only on Linux")
 }
 
-#[derive(Default)]
-struct ReceiverClipboardState {
-    tracker: ClipboardChangeTracker,
-    outgoing: Option<OutgoingClipboardTransfer>,
-    incoming: IncomingClipboardTransfer,
-    next_transfer_id: u64,
-    peer: ClipboardPeerFeatures,
-    /// Incremented whenever a remote item is written into the local clipboard.
-    /// A background read started before that write may have observed the old
-    /// content, so its result is discarded and the clipboard read again.
-    apply_generation: u64,
-    /// Set for phone peers: what they write is recorded as phone content.
-    records_phone_writes: Option<PhoneOrigin>,
-    /// Set for PC peers when phone content mustn't be forwarded to them.
-    withholds_phone_content: Option<PhoneOrigin>,
-}
-
 #[cfg(not(unix))]
 async fn shutdown_signal() -> Result<&'static str> {
     tokio::signal::ctrl_c().await?;
     Ok("Ctrl+C")
-}
-
-/// Reads the local clipboard off the session loop.
-///
-/// `wl-paste` runs as a subprocess, so awaiting it inline delayed every input
-/// frame queued behind a local copy. Only reads triggered by local change
-/// notifications run here. Applying a remote offer stays inline, because a
-/// paste that follows it depends on the clipboard already being written.
-#[derive(Default)]
-struct BackgroundClipboardRead {
-    task: Option<(
-        u64,
-        tokio::task::JoinHandle<edge_linux_input::Result<Option<ClipboardItem>>>,
-    )>,
-    rerun: bool,
-}
-
-impl BackgroundClipboardRead {
-    fn request(&mut self, config: &edge_common::ClipboardConfig, generation: u64) {
-        if self.task.is_some() {
-            self.rerun = true;
-            return;
-        }
-        let config = config.clone();
-        self.task = Some((
-            generation,
-            tokio::spawn(async move { read_clipboard_item(&config).await }),
-        ));
-    }
-
-    /// Completes when the in-flight read finishes and stays pending while idle.
-    /// Polling the join handle by reference keeps this cancellation-safe.
-    async fn finished(&mut self) -> (u64, Result<Option<ClipboardItem>>) {
-        let Some((_, task)) = self.task.as_mut() else {
-            return future::pending().await;
-        };
-        let joined = task.await;
-        let (generation, _) = self
-            .task
-            .take()
-            .expect("background clipboard read disappeared");
-        let result = match joined {
-            Ok(result) => result.map_err(anyhow::Error::from),
-            Err(error) => Err(anyhow::anyhow!("clipboard read task failed: {error}")),
-        };
-        (generation, result)
-    }
-
-    fn take_rerun(&mut self) -> bool {
-        std::mem::take(&mut self.rerun)
-    }
-}
-
-impl Drop for BackgroundClipboardRead {
-    fn drop(&mut self) {
-        if let Some((_, task)) = self.task.take() {
-            task.abort();
-        }
-    }
-}
-
-/// Starts a fresh background read when a change arrived mid-read or a remote
-/// write made the finished result stale. Returns the result only when it is
-/// still current.
-fn accept_background_clipboard_read(
-    reader: &mut BackgroundClipboardRead,
-    config: &edge_common::ClipboardConfig,
-    current_generation: u64,
-    read_generation: u64,
-    result: Result<Option<ClipboardItem>>,
-) -> Option<Result<Option<ClipboardItem>>> {
-    let stale = read_generation != current_generation;
-    if reader.take_rerun() || stale {
-        reader.request(config, current_generation);
-    }
-    (!stale).then_some(result)
-}
-
-impl ReceiverClipboardState {
-    async fn new(config: &AppConfig, peer: ClipboardPeerFeatures) -> Result<Self> {
-        let last_observed = match read_clipboard_item(&config.clipboard).await {
-            Ok(item) => item.as_ref().map(ClipboardItem::id),
-            Err(error) => {
-                tracing::debug!(%error, "skipped initial Linux clipboard observation");
-                None
-            }
-        };
-        Ok(Self {
-            tracker: ClipboardChangeTracker::new(last_observed),
-            outgoing: None,
-            incoming: IncomingClipboardTransfer::default(),
-            next_transfer_id: 0,
-            peer,
-            apply_generation: 0,
-            records_phone_writes: None,
-            withholds_phone_content: None,
-        })
-    }
-
-    fn transfer_limits(config: &AppConfig) -> TransferLimits {
-        TransferLimits {
-            max_image_bytes: config.clipboard.max_image_bytes,
-            max_text_bytes: config.clipboard.max_bytes,
-        }
-    }
-
-    /// For a phone peer: text it sends is recorded as phone content.
-    fn for_phone(mut self, origin: PhoneOrigin) -> Self {
-        self.records_phone_writes = Some(origin);
-        self
-    }
-
-    /// For a PC peer, unless `[phone] forward_clipboard_to_pcs` is on: never
-    /// offer it what a phone put on the clipboard.
-    fn withholding_phone_content(
-        mut self,
-        config: &AppConfig,
-        changes: Option<&ClipboardChanges>,
-    ) -> Self {
-        if !config.phone.forward_clipboard_to_pcs {
-            self.withholds_phone_content = changes.map(ClipboardChanges::phone_origin);
-        }
-        self
-    }
-
-    async fn handle_event(
-        &mut self,
-        config: &AppConfig,
-        writer: &mut impl FrameSink,
-        event: ClipboardEvent,
-    ) -> Result<bool> {
-        match event {
-            ClipboardEvent::TextOffer { text, .. } => {
-                self.handle_text_offer(config, writer, text).await?;
-                Ok(true)
-            }
-            ClipboardEvent::TextRequest => self.send_local_text_offer(config, writer).await,
-            ClipboardEvent::ContentRequest => self.send_local_offer(config, writer).await,
-            event @ (ClipboardEvent::ImageStart { .. }
-            | ClipboardEvent::ImageChunk { .. }
-            | ClipboardEvent::ImageEnd { .. }
-            | ClipboardEvent::ImageCancel { .. }
-            | ClipboardEvent::TextStart { .. }
-            | ClipboardEvent::TextChunk { .. }
-            | ClipboardEvent::TextEnd { .. }) => {
-                let transfer_id = event.transfer_id();
-                let is_cancel = matches!(&event, ClipboardEvent::ImageCancel { .. });
-                if is_cancel
-                    && self
-                        .outgoing
-                        .as_ref()
-                        .is_some_and(|active| Some(active.transfer_id()) == transfer_id)
-                {
-                    self.outgoing = None;
-                    tracing::info!("peer cancelled Linux clipboard transfer");
-                    return Ok(false);
-                }
-                let supported = if is_cancel {
-                    true
-                } else if event.is_text_transfer() {
-                    self.peer.text_chunks
-                } else {
-                    self.peer.images && config.clipboard.images_enabled
-                };
-                if !supported {
-                    if let Some(transfer_id) = transfer_id {
-                        write_secure_frame_writer(
-                            writer,
-                            &Frame::Clipboard(ClipboardEvent::ImageCancel {
-                                transfer_id,
-                                reason: ClipboardCancelReason::Rejected,
-                            }),
-                        )
-                        .await?;
-                    }
-                    return Ok(false);
-                }
-                match self.incoming.handle(event, Self::transfer_limits(config)) {
-                    Ok(Some(ClipboardItem::Image(image))) => {
-                        let remote_id = ClipboardContentId::Image(image.content_sha256);
-                        let current = read_clipboard_item(&config.clipboard).await?;
-                        let current_id = current.as_ref().map(ClipboardItem::id);
-                        if current_id == Some(remote_id) {
-                            self.tracker.mark_observed(current_id);
-                            return Ok(false);
-                        }
-                        if self.local_copy_wins(config, &current_id) {
-                            self.offer_item(config, writer, current, false).await?;
-                            return Ok(false);
-                        }
-                        write_clipboard_image(&config.clipboard, &image).await?;
-                        self.apply_generation = self.apply_generation.wrapping_add(1);
-                        self.tracker.mark_observed(Some(remote_id));
-                        tracing::info!(
-                            width = image.width,
-                            height = image.height,
-                            bytes = image.png.len(),
-                            "updated Linux image clipboard from peer"
-                        );
-                        Ok(true)
-                    }
-                    Ok(Some(ClipboardItem::Text(text))) => {
-                        tracing::info!(bytes = text.len(), "received chunked clipboard text");
-                        self.handle_text_offer(config, writer, text).await?;
-                        Ok(true)
-                    }
-                    Ok(None) => Ok(false),
-                    Err(error) => {
-                        self.incoming.clear();
-                        if let Some(transfer_id) = transfer_id.filter(|_| !is_cancel) {
-                            let reason = match &error {
-                                ClipboardError::EncodedTooLarge { .. }
-                                | ClipboardError::TooManyPixels { .. }
-                                | ClipboardError::InvalidDimensions => {
-                                    ClipboardCancelReason::Rejected
-                                }
-                                _ => ClipboardCancelReason::Invalid,
-                            };
-                            write_secure_frame_writer(
-                                writer,
-                                &Frame::Clipboard(ClipboardEvent::ImageCancel {
-                                    transfer_id,
-                                    reason,
-                                }),
-                            )
-                            .await?;
-                        }
-                        tracing::warn!(%error, "rejected peer clipboard transfer");
-                        Ok(false)
-                    }
-                }
-            }
-        }
-    }
-
-    /// Whether an incoming offer loses to a local copy this peer hasn't seen,
-    /// in which case the local copy is offered back instead. That settles two
-    /// sides copying at once. A phone that only gets this machine's clipboard
-    /// when it's sent on purpose never sees local copies, so its sends would
-    /// always lose; there it always wins.
-    fn local_copy_wins(&self, config: &AppConfig, current_id: &Option<ClipboardContentId>) -> bool {
-        if self.records_phone_writes.is_some() && !config.phone.send_clipboard_to_phones {
-            return false;
-        }
-        current_id.is_some() && !self.tracker.is_observed(current_id)
-    }
-
-    async fn handle_text_offer(
-        &mut self,
-        config: &AppConfig,
-        writer: &mut impl FrameSink,
-        remote_text: String,
-    ) -> Result<()> {
-        let remote_item = ClipboardItem::Text(remote_text.clone());
-        let remote_id = remote_item.id();
-        let current = read_clipboard_item(&config.clipboard).await?;
-        let current_id = current.as_ref().map(ClipboardItem::id);
-        if current_id == Some(remote_id) {
-            self.tracker.mark_observed(current_id);
-            return Ok(());
-        }
-        if self.local_copy_wins(config, &current_id) {
-            self.offer_item(config, writer, current, false).await?;
-            return Ok(());
-        }
-        write_clipboard_text(&config.clipboard, &remote_text).await?;
-        self.apply_generation = self.apply_generation.wrapping_add(1);
-        self.tracker.mark_observed(Some(remote_id));
-        if let Some(origin) = &self.records_phone_writes {
-            origin.record(remote_id);
-        }
-        tracing::info!("updated Linux clipboard from peer");
-        Ok(())
-    }
-
-    async fn send_local_offer(
-        &mut self,
-        config: &AppConfig,
-        writer: &mut impl FrameSink,
-    ) -> Result<bool> {
-        let current = read_clipboard_item(&config.clipboard).await?;
-        self.offer_item(config, writer, current, true).await
-    }
-
-    async fn send_local_text_offer(
-        &mut self,
-        config: &AppConfig,
-        writer: &mut impl FrameSink,
-    ) -> Result<bool> {
-        let Some(text) = read_clipboard_text(&config.clipboard).await? else {
-            return Ok(false);
-        };
-        let item = ClipboardItem::Text(text.clone());
-        let Some(sequence) = self.tracker.offer_current(Some(item.id())) else {
-            return Ok(false);
-        };
-        self.send_text(writer, sequence, text).await
-    }
-
-    /// Reads the clipboard inline and offers it. Phone sessions carry no
-    /// input, so a slow read there has nothing to delay.
-    async fn send_changed_offer(
-        &mut self,
-        config: &AppConfig,
-        writer: &mut impl FrameSink,
-    ) -> Result<bool> {
-        let current = read_clipboard_item(&config.clipboard).await?;
-        self.offer_item(config, writer, current, false).await
-    }
-
-    async fn offer_item(
-        &mut self,
-        config: &AppConfig,
-        writer: &mut impl FrameSink,
-        current: Option<ClipboardItem>,
-        force: bool,
-    ) -> Result<bool> {
-        let current_id = current.as_ref().map(ClipboardItem::id);
-        if let (Some(origin), Some(id)) = (&self.withholds_phone_content, &current_id)
-            && origin.is_from_phone(id)
-        {
-            self.tracker.mark_observed(current_id);
-            return Ok(false);
-        }
-        let sequence = if force {
-            self.tracker.offer_current(current_id)
-        } else {
-            self.tracker.offer_if_changed(current_id)
-        };
-        let Some(sequence) = sequence else {
-            return Ok(false);
-        };
-        match current {
-            Some(ClipboardItem::Text(text)) => self.send_text(writer, sequence, text).await,
-            Some(ClipboardItem::Image(image))
-                if self.peer.images && config.clipboard.images_enabled =>
-            {
-                self.cancel_outgoing(writer).await?;
-                self.outgoing = Some(OutgoingClipboardTransfer::image(
-                    self.next_transfer_id(),
-                    sequence,
-                    image,
-                ));
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
-    }
-
-    /// Sends text inline when it fits in one encrypted frame, otherwise as a
-    /// chunked transfer. Text that is too large for a peer without chunking is
-    /// skipped with a warning instead of failing the session.
-    async fn send_text(
-        &mut self,
-        writer: &mut impl FrameSink,
-        sequence: u64,
-        text: String,
-    ) -> Result<bool> {
-        self.cancel_outgoing(writer).await?;
-        let frame = Frame::Clipboard(ClipboardEvent::TextOffer { sequence, text });
-        if fits_secure_frame(&frame) {
-            write_secure_frame_writer(writer, &frame).await?;
-            return Ok(true);
-        }
-        let Frame::Clipboard(ClipboardEvent::TextOffer { text, .. }) = frame else {
-            unreachable!("frame was constructed as a text offer");
-        };
-        if !self.peer.text_chunks {
-            tracing::warn!(
-                bytes = text.len(),
-                "clipboard text is too large for one frame and the peer cannot receive chunked text; not sent"
-            );
-            return Ok(false);
-        }
-        tracing::info!(
-            bytes = text.len(),
-            "sending clipboard text as a chunked transfer"
-        );
-        self.outgoing = Some(OutgoingClipboardTransfer::text(
-            self.next_transfer_id(),
-            sequence,
-            text,
-        ));
-        Ok(true)
-    }
-
-    async fn cancel_outgoing(&mut self, writer: &mut impl FrameSink) -> Result<()> {
-        if let Some(active) = self.outgoing.take() {
-            write_secure_frame_writer(
-                writer,
-                &Frame::Clipboard(active.cancel_event(ClipboardCancelReason::Replaced)),
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    fn next_transfer_id(&mut self) -> u64 {
-        self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
-        self.next_transfer_id
-    }
-
-    async fn send_next_image_frame(&mut self, writer: &mut impl FrameSink) -> Result<bool> {
-        let Some(transfer) = self.outgoing.as_mut() else {
-            return Ok(false);
-        };
-        let Some(event) = transfer.next_event() else {
-            self.outgoing = None;
-            return Ok(false);
-        };
-        let completed = matches!(
-            event,
-            ClipboardEvent::ImageEnd { .. } | ClipboardEvent::TextEnd { .. }
-        );
-        write_secure_frame_writer(writer, &Frame::Clipboard(event)).await?;
-        if completed {
-            self.outgoing = None;
-        }
-        Ok(completed)
-    }
 }
 
 #[derive(Default, Clone, PartialEq, Eq)]

@@ -102,7 +102,7 @@ impl ClipboardChanges {
 #[cfg(test)]
 impl ClipboardHub {
     /// A hub driven by the test instead of `wl-paste`.
-    fn manual() -> (Self, watch::Sender<u64>) {
+    pub(crate) fn manual() -> (Self, watch::Sender<u64>) {
         let (sender, changes) = watch::channel(0_u64);
         let hub = Self {
             changes,
