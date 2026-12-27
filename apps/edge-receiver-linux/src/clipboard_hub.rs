@@ -8,16 +8,23 @@
 //! The hub also remembers what a phone last put on the clipboard, so PC
 //! sessions can hold it back when phone content mustn't reach other PCs.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 
 use edge_clipboard::ClipboardContentId;
 use tokio::sync::watch;
 
 use crate::AbortOnDropTask;
 
+/// Number of recently applied phone clipboard IDs kept protected so
+/// overlapping writes that finish out of order cannot unmask each other.
+const RECENT_PHONE_ORIGINS: usize = 4;
+
 #[derive(Default)]
 struct PhoneOriginState {
-    applied: Option<ClipboardContentId>,
+    recent: VecDeque<ClipboardContentId>,
     pending: Vec<ClipboardContentId>,
 }
 
@@ -29,33 +36,31 @@ pub(crate) struct PhoneOrigin(Arc<Mutex<PhoneOriginState>>);
 
 /// RAII guard for an in-flight phone clipboard write.
 ///
-/// Calling [`PendingPhoneWrite::commit`] promotes the content to `applied`
-/// after the Wayland write succeeds. Dropping without committing removes the
-/// pending entry while keeping the previously applied phone content protected.
+/// Calling [`PendingPhoneWrite::commit`] records the content in `recent`
+/// after the Wayland write succeeds. Dropping always removes the pending
+/// entry while keeping previously committed phone content protected.
 pub(crate) struct PendingPhoneWrite {
     origin: PhoneOrigin,
     id: ClipboardContentId,
-    committed: bool,
 }
 
 impl PendingPhoneWrite {
-    pub fn commit(mut self) {
-        self.committed = true;
+    pub fn commit(self) {
         let mut state = self.origin.0.lock().unwrap_or_else(|p| p.into_inner());
-        state.applied = Some(self.id);
-        if let Some(pos) = state.pending.iter().position(|entry| entry == &self.id) {
-            state.pending.swap_remove(pos);
+        state.recent.retain(|entry| entry != &self.id);
+        state.recent.push_back(self.id);
+        while state.recent.len() > RECENT_PHONE_ORIGINS {
+            state.recent.pop_front();
         }
+        // `Drop` removes `self.id` from `pending`.
     }
 }
 
 impl Drop for PendingPhoneWrite {
     fn drop(&mut self) {
-        if !self.committed {
-            let mut state = self.origin.0.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(pos) = state.pending.iter().position(|entry| entry == &self.id) {
-                state.pending.swap_remove(pos);
-            }
+        let mut state = self.origin.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pos) = state.pending.iter().position(|entry| entry == &self.id) {
+            state.pending.swap_remove(pos);
         }
     }
 }
@@ -68,13 +73,12 @@ impl PhoneOrigin {
         PendingPhoneWrite {
             origin: self.clone(),
             id,
-            committed: false,
         }
     }
 
     pub fn is_from_phone(&self, id: &ClipboardContentId) -> bool {
         let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        state.applied.as_ref() == Some(id) || state.pending.contains(id)
+        state.recent.contains(id) || state.pending.contains(id)
     }
 }
 
@@ -257,9 +261,12 @@ mod tests {
         assert!(origin.is_from_phone(&first));
         assert!(!origin.is_from_phone(&second));
 
-        // Committing a later write promotes it to `applied`.
-        origin.begin_write(second).commit();
-        assert!(!origin.is_from_phone(&first));
+        // Overlapping successful commits that finish out of order keep both protected.
+        let pending_a = origin.begin_write(first);
+        let pending_b = origin.begin_write(second);
+        pending_b.commit();
+        pending_a.commit();
+        assert!(origin.is_from_phone(&first));
         assert!(origin.is_from_phone(&second));
     }
 }

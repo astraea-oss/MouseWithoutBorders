@@ -32,13 +32,13 @@ pub(super) trait InputExecutor: Send {
 }
 
 pub(super) struct HyprlandInputExecutor {
-    clipboard: Option<ClipboardConfig>,
+    clipboard: Option<(ClipboardConfig, crate::clipboard_hub::PhoneOrigin)>,
     pointer: Option<edge_linux_input::HyprlandVirtualInputBackend>,
     held: HeldButton,
 }
 
 impl HyprlandInputExecutor {
-    pub fn new(clipboard: Option<ClipboardConfig>) -> Self {
+    pub fn new(clipboard: Option<(ClipboardConfig, crate::clipboard_hub::PhoneOrigin)>) -> Self {
         Self {
             clipboard,
             pointer: None,
@@ -126,11 +126,11 @@ impl InputExecutor for HyprlandInputExecutor {
                     !text.is_empty() && text.len() <= 2048,
                     "Paste at most 2048 UTF-8 bytes at once"
                 );
-                let config = self
+                let clipboard = self
                     .clipboard
                     .as_ref()
                     .context("This phone does not have clipboard permission")?;
-                edge_linux_input::write_clipboard_text(config, text).await?;
+                write_phone_clipboard_text(clipboard, text).await?;
             }
             let script = guarded_lua(&frame.window, &action)?;
             eval(
@@ -455,11 +455,22 @@ async fn press_key(
     Ok(())
 }
 
+async fn write_phone_clipboard_text(
+    (config, origin): &(ClipboardConfig, crate::clipboard_hub::PhoneOrigin),
+    text: &str,
+) -> Result<()> {
+    let id = edge_clipboard::ClipboardItem::Text(text.to_string()).id();
+    let pending = origin.begin_write(id);
+    edge_linux_input::write_clipboard_text(config, text).await?;
+    pending.commit();
+    Ok(())
+}
+
 async fn type_text(
     backend: &edge_linux_input::HyprlandVirtualInputBackend,
     backspaces: u8,
     text: &str,
-    clipboard: Option<&ClipboardConfig>,
+    clipboard: Option<&(ClipboardConfig, crate::clipboard_hub::PhoneOrigin)>,
 ) -> Result<()> {
     ensure!(text.len() <= 256, "Type at most 256 UTF-8 bytes at once");
     for _ in 0..backspaces {
@@ -470,8 +481,8 @@ async fn type_text(
         if pasted.is_empty() {
             return Ok(());
         }
-        let config = clipboard.context("Typing this character needs the clipboard permission")?;
-        edge_linux_input::write_clipboard_text(config, pasted).await?;
+        let clipboard = clipboard.context("Typing this character needs the clipboard permission")?;
+        write_phone_clipboard_text(clipboard, pasted).await?;
         pasted.clear();
         press_key(backend, &[KEY_LEFTCTRL], KEY_V).await
     };

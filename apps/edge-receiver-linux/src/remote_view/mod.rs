@@ -102,7 +102,7 @@ impl RemoteView {
     pub fn start(
         view_id: u64,
         control: bool,
-        clipboard: Option<ClipboardConfig>,
+        clipboard: Option<(ClipboardConfig, crate::clipboard_hub::PhoneOrigin)>,
         owner: Option<OwnedMutexGuard<()>>,
         control_state: Option<watch::Receiver<Snapshot>>,
         chunked: bool,

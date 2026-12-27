@@ -1637,7 +1637,7 @@ async fn run_phone_session(
         .clipboard
         .as_ref()
         .filter(|_| phone.allowed_features.contains(&PhoneFeature::Clipboard))
-        .map(|s| s.config.clipboard.clone());
+        .map(|s| (s.config.clipboard.clone(), s.changes.phone_origin()));
     let clipboard_allowed = phone.allowed_features.contains(&PhoneFeature::Clipboard);
     let audio_allowed = phone.allowed_features.contains(&PhoneFeature::Audio);
     let (audio_stopped_tx, mut audio_stopped) = mpsc::unbounded_channel::<(u64, String)>();

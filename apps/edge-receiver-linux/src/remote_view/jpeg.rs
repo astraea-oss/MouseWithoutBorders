@@ -58,6 +58,7 @@ pub(super) struct GrimJpegSource {
     chunked: bool,
     limits: CaptureLimits,
     pace: tokio::time::Interval,
+    in_flight: Option<tokio::task::JoinHandle<Result<ProducedFrame>>>,
 }
 
 impl GrimJpegSource {
@@ -68,6 +69,15 @@ impl GrimJpegSource {
             chunked,
             limits: CaptureLimits::new(chunked, initial_size),
             pace,
+            in_flight: None,
+        }
+    }
+}
+
+impl Drop for GrimJpegSource {
+    fn drop(&mut self) {
+        if let Some(handle) = self.in_flight.take() {
+            handle.abort();
         }
     }
 }
@@ -87,21 +97,35 @@ impl FrameSource for GrimJpegSource {
 
     fn next_frame(&mut self) -> BoxFuture<'_, Option<Result<ProducedFrame>>> {
         Box::pin(async move {
-            self.pace.tick().await;
-            let started = Instant::now();
-            let result = capture(self.limits).await.map(|(window, crop, jpeg, width, height)| {
-                ProducedFrame {
-                    window,
-                    crop,
-                    data: jpeg,
-                    width,
-                    height,
-                    payload: FramePayload::Jpeg,
-                    capture: started.elapsed(),
-                    encode: Duration::ZERO,
-                }
-            });
-            Some(result)
+            if self.in_flight.is_none() {
+                self.pace.tick().await;
+                let limits = self.limits;
+                self.in_flight = Some(tokio::spawn(async move {
+                    let started = Instant::now();
+                    capture(limits).await.map(|(window, crop, jpeg, width, height)| {
+                        ProducedFrame {
+                            window,
+                            crop,
+                            data: jpeg,
+                            width,
+                            height,
+                            payload: FramePayload::Jpeg,
+                            capture: started.elapsed(),
+                            encode: Duration::ZERO,
+                        }
+                    })
+                }));
+            }
+            let outcome = self
+                .in_flight
+                .as_mut()
+                .expect("in_flight spawned above")
+                .await;
+            self.in_flight = None;
+            match outcome {
+                Ok(result) => Some(result),
+                Err(error) => Some(Err(anyhow::anyhow!("JPEG capture task failed: {error}"))),
+            }
         })
     }
 
