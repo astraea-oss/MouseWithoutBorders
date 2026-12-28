@@ -25,6 +25,7 @@ const SLOW_RETRY: Duration = Duration::from_secs(3);
 
 /// What the pages show about the backend itself.
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Connection {
     Connecting,
@@ -54,6 +55,7 @@ pub enum Connection {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct UiState {
     pub connection: Connection,
     pub snapshot: Option<Box<Snapshot>>,
@@ -64,10 +66,15 @@ pub struct UiState {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct UiError {
     pub kind: ErrorKind,
     pub message: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "ts",
+        ts(as = "Option<Vec<edge_control::FieldError>>", optional)
+    )]
     pub fields: Vec<edge_control::FieldError>,
 }
 

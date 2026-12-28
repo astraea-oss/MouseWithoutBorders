@@ -33,16 +33,19 @@ use edge_crypto::{
 };
 use edge_protocol::{
     AudioDirection, CLIPBOARD_IMAGE_EXTENSION,
-    FILE_DUPLICATES_EXTENSION, FILE_TRANSFER_EXTENSION, FileDecisionOutcome, FileRejection, Frame,
+    FILE_DUPLICATES_EXTENSION, FILE_TRANSFER_EXTENSION, Frame,
     HYPR_PHONE_EXTENSION, Heartbeat, Hello, MEDIA_REMOTE_EXTENSION, MEDIA_REMOTE_REVERSE_EXTENSION,
-    MediaCommandKind, MediaSubscription, NOTIFICATIONS_EXTENSION, PHONE_AUDIO_INVITE_EXTENSION,
+    MediaCommandKind, NOTIFICATIONS_EXTENSION, PHONE_AUDIO_INVITE_EXTENSION,
     PHONE_GRANTS_EXTENSION, PHONE_WINDOW_FOCUS_EXTENSION, PHONE_WINDOW_GESTURES_EXTENSION,
     PHONE_WINDOW_NAVIGATION_EXTENSION, PHONE_WINDOW_TYPING_EXTENSION, PHONE_WINDOW_VIDEO_EXTENSION,
     PHONE_WINDOW_VIDEO_MODES_EXTENSION, PHONE_WINDOW_VIDEO_UDP_EXTENSION,
     PHONE_WINDOW_VIEW_CHUNKS_EXTENSION, PHONE_WINDOW_VIEW_EXTENSION, PROTOCOL_VERSION, PhoneEvent,
-    RemoteAction, RemoteError, WindowFocusState,
+    RemoteError, WindowFocusState,
 };
-use edge_protocol::{outbox::Outbox, scheduler::BulkClass};
+use edge_protocol::{
+    outbox::Outbox,
+    scheduler::{BulkClass, LatestKey},
+};
 use edge_runtime::{SecureFrameReader, SecureFrameSession};
 use tokio::{
     io::ReadHalf,
@@ -60,8 +63,8 @@ use crate::{
     media_hub::MediaHub,
     notifications::{FreedesktopNotifications, NotificationMirror},
     phone_audio::{self, PhoneAudio},
-    phone_files::{FilesAction, PhoneFiles},
-    phone_media::{self, PhoneMedia},
+    phone_files::{FilesAction, FilesFeature},
+    phone_media::MediaFeature,
     phone_pairing::{PAIRING_WINDOW, PairingRefusal, PairingWindow, lan_addresses, pairing_uri},
     phone_players::{self, PhonePlayers, Publishing},
     receiver_hub::ReceiverHub,
@@ -163,135 +166,32 @@ pub(crate) fn admit_phone(
     }
 }
 
-/// What a phone may send. Anything else closes its session.
-#[derive(Debug, PartialEq, Eq)]
-enum PhoneFrame {
-    Heartbeat(u64),
-    Error,
-    Clipboard,
-    Notification,
-    AudioRequest(Option<AudioDirection>, u16),
-    AudioStopped,
-    WindowFocusSubscribe(bool),
-    RemoteRequest(u64, bool, bool),
-    RemoteAck(u64, u64),
-    RemoteInput(u64, u64, RemoteAction),
-    RemoteSize(u16, u16),
-    RemoteKeyframe(u64),
-    RemoteMode(u64, bool),
-    RemoteUdpOffer(u64, u16),
-    PairRequest(String),
-    Unpair,
-    MediaSubscribe(MediaSubscription),
-    MediaArtworkRequest([u8; 32]),
-    MediaCommand(u64, u64, MediaCommandKind),
-    /// The phone's own players (`media-remote-reverse-v1`).
-    PhoneMedia(Box<PhoneEvent>),
-    /// File transfer, either direction.
-    File(Box<PhoneEvent>),
-    NotAllowed(&'static str),
-}
-
-fn classify_phone_frame(frame: &Frame) -> PhoneFrame {
+/// Frames that phones are never allowed to send. Anything returning `Some`
+/// closes the phone's session.
+fn disallowed_frame_name(frame: &Frame) -> Option<&'static str> {
     match frame {
-        Frame::Heartbeat(Heartbeat { sequence }) => PhoneFrame::Heartbeat(*sequence),
-        Frame::Error(_) => PhoneFrame::Error,
-        Frame::Clipboard(_) => PhoneFrame::Clipboard,
-        Frame::Notification(_) => PhoneFrame::Notification,
-        Frame::NotificationSync(_) => PhoneFrame::NotAllowed("NotificationSync"),
-        Frame::Phone(PhoneEvent::PairRequest { token }) => PhoneFrame::PairRequest(token.clone()),
-        Frame::Phone(PhoneEvent::Unpair) => PhoneFrame::Unpair,
-        Frame::Phone(PhoneEvent::PairAccepted) => PhoneFrame::NotAllowed("PairAccepted"),
-        Frame::Phone(PhoneEvent::AudioRequest {
-            direction,
-            udp_port,
-        }) => PhoneFrame::AudioRequest(*direction, *udp_port),
-        Frame::Phone(PhoneEvent::AudioStopped { .. }) => PhoneFrame::AudioStopped,
-        Frame::Phone(PhoneEvent::AudioStart { .. }) => PhoneFrame::NotAllowed("AudioStart"),
-        Frame::Phone(PhoneEvent::AudioInvite { .. }) => PhoneFrame::NotAllowed("AudioInvite"),
-        Frame::Phone(PhoneEvent::WindowFocusSubscribe { enabled }) => {
-            PhoneFrame::WindowFocusSubscribe(*enabled)
-        }
-        Frame::Phone(PhoneEvent::WindowFocusUpdate { .. }) => {
-            PhoneFrame::NotAllowed("WindowFocusUpdate")
-        }
-        Frame::Phone(PhoneEvent::RemoteViewRequest {
-            view_id,
-            enabled,
-            control,
-        }) => PhoneFrame::RemoteRequest(*view_id, *enabled, *control),
-        Frame::Phone(PhoneEvent::RemoteViewAck { view_id, frame_id }) => {
-            PhoneFrame::RemoteAck(*view_id, *frame_id)
-        }
-        Frame::Phone(PhoneEvent::RemoteViewInput {
-            view_id,
-            frame_id,
-            action,
-        }) => PhoneFrame::RemoteInput(*view_id, *frame_id, action.clone()),
-        Frame::Phone(PhoneEvent::RemoteViewSize { width, height }) => {
-            PhoneFrame::RemoteSize(*width, *height)
-        }
-        Frame::Phone(PhoneEvent::RemoteVideoKeyframe { view_id }) => {
-            PhoneFrame::RemoteKeyframe(*view_id)
-        }
-        Frame::Phone(PhoneEvent::RemoteVideoMode { view_id, media }) => {
-            PhoneFrame::RemoteMode(*view_id, *media)
-        }
-        Frame::Phone(PhoneEvent::RemoteVideoUdpOffer { view_id, udp_port }) => {
-            PhoneFrame::RemoteUdpOffer(*view_id, *udp_port)
-        }
-        Frame::Phone(PhoneEvent::RemoteVideoUdpStart { .. }) => {
-            PhoneFrame::NotAllowed("RemoteVideoUdpStart")
-        }
-        Frame::Phone(PhoneEvent::GrantsChanged { .. }) => PhoneFrame::NotAllowed("GrantsChanged"),
-        Frame::Phone(PhoneEvent::MediaSubscribe { mode }) => PhoneFrame::MediaSubscribe(*mode),
-        Frame::Phone(PhoneEvent::MediaArtworkRequest { hash }) => {
-            PhoneFrame::MediaArtworkRequest(*hash)
-        }
-        Frame::Phone(PhoneEvent::MediaCommand {
-            request_id,
-            player_id,
-            command,
-        }) => PhoneFrame::MediaCommand(*request_id, *player_id, *command),
-        Frame::Phone(
-            PhoneEvent::FilesInfo { .. }
-            | PhoneEvent::FileOfferStart { .. }
-            | PhoneEvent::FileOfferPage { .. }
-            | PhoneEvent::FileOfferEnd { .. }
-            | PhoneEvent::FileDecision { .. }
-            | PhoneEvent::FileReplayPage { .. }
-            | PhoneEvent::FileReplayEnd { .. }
-            | PhoneEvent::FileCredit { .. }
-            | PhoneEvent::FileChunk { .. }
-            | PhoneEvent::FileDone { .. }
-            | PhoneEvent::FileResult { .. }
-            | PhoneEvent::FileCancel { .. }
-            | PhoneEvent::FileProbe { .. }
-            | PhoneEvent::FileProbeAck { .. },
-        ) => PhoneFrame::File(Box::new(match frame {
-            Frame::Phone(event) => event.clone(),
-            _ => unreachable!("matched a phone frame"),
-        })),
-        Frame::Phone(
-            event @ (PhoneEvent::MediaSnapshot { .. }
-            | PhoneEvent::MediaState { .. }
-            | PhoneEvent::MediaArtwork { .. }
-            | PhoneEvent::MediaCommandResult { .. }),
-        ) => PhoneFrame::PhoneMedia(Box::new(event.clone())),
+        Frame::NotificationSync(_) => Some("NotificationSync"),
+        Frame::Phone(PhoneEvent::PairAccepted) => Some("PairAccepted"),
+        Frame::Phone(PhoneEvent::AudioStart { .. }) => Some("AudioStart"),
+        Frame::Phone(PhoneEvent::AudioInvite { .. }) => Some("AudioInvite"),
+        Frame::Phone(PhoneEvent::WindowFocusUpdate { .. }) => Some("WindowFocusUpdate"),
+        Frame::Phone(PhoneEvent::RemoteVideoUdpStart { .. }) => Some("RemoteVideoUdpStart"),
+        Frame::Phone(PhoneEvent::GrantsChanged { .. }) => Some("GrantsChanged"),
         Frame::Phone(
             PhoneEvent::RemoteViewFrame(_)
             | PhoneEvent::RemoteViewFrameChunk { .. }
             | PhoneEvent::RemoteVideoFrame { .. }
             | PhoneEvent::RemoteViewStatus { .. }
             | PhoneEvent::RemoteViewInputResult { .. },
-        ) => PhoneFrame::NotAllowed("RemoteViewOutput"),
-        Frame::Hello(_) => PhoneFrame::NotAllowed("Hello"),
-        Frame::ScreenInfo(_) => PhoneFrame::NotAllowed("ScreenInfo"),
-        Frame::Input(_) => PhoneFrame::NotAllowed("Input"),
-        Frame::Control(_) => PhoneFrame::NotAllowed("Control"),
-        Frame::Audio(_) => PhoneFrame::NotAllowed("Audio"),
-        Frame::Pairing(_) => PhoneFrame::NotAllowed("Pairing"),
-        Frame::Role(_) => PhoneFrame::NotAllowed("Role"),
+        ) => Some("RemoteViewOutput"),
+        Frame::Hello(_) => Some("Hello"),
+        Frame::ScreenInfo(_) => Some("ScreenInfo"),
+        Frame::Input(_) => Some("Input"),
+        Frame::Control(_) => Some("Control"),
+        Frame::Audio(_) => Some("Audio"),
+        Frame::Pairing(_) => Some("Pairing"),
+        Frame::Role(_) => Some("Role"),
+        _ => None,
     }
 }
 
@@ -400,7 +300,7 @@ pub(crate) enum PhoneRequest {
         name: String,
         reply: oneshot::Sender<Result<bool, String>>,
     },
-    /// From the tray: start a stream this way with a connected phone, or
+    /// From the hub: start a stream this way with a connected phone, or
     /// stop its stream with `None`.
     Audio {
         fingerprint: String,
@@ -535,34 +435,43 @@ enum Entry {
     Pairing,
 }
 
-/// Everything a session task needs to know about its phone.
-struct SessionContext {
+/// Who the connected phone is.
+struct PhoneIdentity {
     name: String,
     fingerprint: String,
     ip: IpAddr,
-    requests: mpsc::UnboundedSender<PhoneRequest>,
-    clipboard: Option<ClipboardSource>,
+}
+
+/// Protocol extensions negotiated in the Hello handshake.
+#[derive(Default)]
+struct NegotiatedFeatures {
     /// Both sides take clipboard images.
     clipboard_images: bool,
+    /// The phone takes `AudioInvite`, so the tray can start streams.
+    audio_invite: bool,
+    window_focus: bool,
+    remote_view: bool,
+    /// The phone reassembles chunked frames and reports its frame size.
+    remote_chunks: bool,
+    /// Both sides do HEVC video (and chunks); views stream video, not JPEG.
+    remote_video: bool,
+    /// The phone can switch video views between Text and Media mode.
+    video_modes: bool,
+    /// Video views may move to their own UDP stream.
+    video_udp: bool,
+    /// The phone takes `GrantsChanged` rather than reconnecting.
+    grants: bool,
+    /// The phone understands "already there" results.
+    files_duplicates: bool,
+}
+
+/// Shared receiver hubs and state directories wired into one phone session.
+struct SessionHubs {
+    requests: mpsc::UnboundedSender<PhoneRequest>,
+    clipboard: Option<ClipboardSource>,
     notifications: Option<SessionNotifications>,
     /// Where audio routing journals live.
     state_dir: PathBuf,
-    /// The phone takes `AudioInvite`, so the tray can start streams.
-    accepts_audio_invite: bool,
-    accepts_window_focus: bool,
-    accepts_remote_view: bool,
-    /// The phone reassembles chunked frames and reports its frame size.
-    accepts_remote_chunks: bool,
-    /// Both sides do HEVC video (and chunks); views stream video, not JPEG.
-    accepts_remote_video: bool,
-    /// The phone can switch video views between Text and Media mode.
-    accepts_video_modes: bool,
-    /// Video views may move to their own UDP stream.
-    accepts_video_udp: bool,
-    /// The phone takes `GrantsChanged` rather than reconnecting.
-    accepts_grants: bool,
-    /// The receiver's grant generation when this session was admitted.
-    grant_generation: u64,
     /// Both sides do the media remote.
     media: Option<MediaHub>,
     /// Both sides do the reverse media remote: where to publish the phone's
@@ -570,10 +479,17 @@ struct SessionContext {
     media_reverse: Option<Publishing>,
     /// Both sides do file transfer.
     files: Option<FilesHub>,
-    /// The phone understands "already there" results.
-    files_duplicates: bool,
     remote_owner: Arc<tokio::sync::Mutex<()>>,
-    hub: Option<ReceiverHub>,
+    receiver: Option<ReceiverHub>,
+}
+
+/// Everything a session task needs to know about its phone.
+struct SessionConfig {
+    identity: PhoneIdentity,
+    negotiated: NegotiatedFeatures,
+    hubs: SessionHubs,
+    /// The receiver's grant generation when this session was admitted.
+    initial_grant_generation: u64,
 }
 
 /// What a phone session needs to sync the clipboard: the receiver's
@@ -806,58 +722,64 @@ impl PhoneSessions {
         });
         let log_path = self.log_path.clone();
         let timings = self.timings;
-        let context = SessionContext {
-            name: name.clone(),
-            fingerprint: fingerprint.clone(),
-            ip: addr.ip(),
-            requests: self.requests_tx.clone(),
-            clipboard: self.clipboard.as_ref().map(ClipboardSource::resubscribe),
-            clipboard_images: images && phone_takes_images,
-            notifications,
-            state_dir: edge_common::default_state_dir(),
-            accepts_audio_invite: advertises(PHONE_AUDIO_INVITE_EXTENSION),
-            accepts_window_focus: advertises(PHONE_WINDOW_FOCUS_EXTENSION),
-            accepts_remote_view: advertises(PHONE_WINDOW_VIEW_EXTENSION),
-            accepts_remote_chunks: advertises(PHONE_WINDOW_VIEW_EXTENSION)
-                && advertises(PHONE_WINDOW_VIEW_CHUNKS_EXTENSION),
-            accepts_remote_video: advertises(PHONE_WINDOW_VIEW_EXTENSION)
-                && advertises(PHONE_WINDOW_VIEW_CHUNKS_EXTENSION)
-                && advertises(PHONE_WINDOW_VIDEO_EXTENSION)
-                && crate::remote_view::video_available(),
-            accepts_video_modes: advertises(PHONE_WINDOW_VIDEO_MODES_EXTENSION)
-                && crate::remote_view::video_available(),
-            accepts_video_udp: advertises(PHONE_WINDOW_VIDEO_UDP_EXTENSION)
-                && crate::remote_view::video_available()
-                && crate::remote_view::udp_enabled(),
-            accepts_grants: advertises(PHONE_GRANTS_EXTENSION),
-            grant_generation: self.grant_generation,
-            media: self
-                .media_hub
-                .clone()
-                .filter(|_| advertises(MEDIA_REMOTE_EXTENSION)),
-            media_reverse: self
-                .media_hub
-                .as_ref()
-                .and_then(MediaHub::publishing)
-                .filter(|_| advertises(MEDIA_REMOTE_REVERSE_EXTENSION)),
-            files: self
-                .files_hub
-                .clone()
-                .filter(|_| advertises(FILE_TRANSFER_EXTENSION)),
-            files_duplicates: advertises(FILE_DUPLICATES_EXTENSION),
-            remote_owner: self.remote_owner.clone(),
-            hub: self.hub.clone(),
+        let config = SessionConfig {
+            identity: PhoneIdentity {
+                name: name.clone(),
+                fingerprint: fingerprint.clone(),
+                ip: addr.ip(),
+            },
+            negotiated: NegotiatedFeatures {
+                clipboard_images: images && phone_takes_images,
+                audio_invite: advertises(PHONE_AUDIO_INVITE_EXTENSION),
+                window_focus: advertises(PHONE_WINDOW_FOCUS_EXTENSION),
+                remote_view: advertises(PHONE_WINDOW_VIEW_EXTENSION),
+                remote_chunks: advertises(PHONE_WINDOW_VIEW_EXTENSION)
+                    && advertises(PHONE_WINDOW_VIEW_CHUNKS_EXTENSION),
+                remote_video: advertises(PHONE_WINDOW_VIEW_EXTENSION)
+                    && advertises(PHONE_WINDOW_VIEW_CHUNKS_EXTENSION)
+                    && advertises(PHONE_WINDOW_VIDEO_EXTENSION)
+                    && crate::remote_view::video_available(),
+                video_modes: advertises(PHONE_WINDOW_VIDEO_MODES_EXTENSION)
+                    && crate::remote_view::video_available(),
+                video_udp: advertises(PHONE_WINDOW_VIDEO_UDP_EXTENSION)
+                    && crate::remote_view::video_available()
+                    && crate::remote_view::udp_enabled(),
+                grants: advertises(PHONE_GRANTS_EXTENSION),
+                files_duplicates: advertises(FILE_DUPLICATES_EXTENSION),
+            },
+            hubs: SessionHubs {
+                requests: self.requests_tx.clone(),
+                clipboard: self.clipboard.as_ref().map(ClipboardSource::resubscribe),
+                notifications,
+                state_dir: edge_common::default_state_dir(),
+                media: self
+                    .media_hub
+                    .clone()
+                    .filter(|_| advertises(MEDIA_REMOTE_EXTENSION)),
+                media_reverse: self
+                    .media_hub
+                    .as_ref()
+                    .and_then(MediaHub::publishing)
+                    .filter(|_| advertises(MEDIA_REMOTE_REVERSE_EXTENSION)),
+                files: self
+                    .files_hub
+                    .clone()
+                    .filter(|_| advertises(FILE_TRANSFER_EXTENSION)),
+                remote_owner: self.remote_owner.clone(),
+                receiver: self.hub.clone(),
+            },
+            initial_grant_generation: self.grant_generation,
         };
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (exited_tx, exited) = watch::channel(());
         let task = tokio::spawn(async move {
             // Dropped when the task ends or is aborted, closing `exited`.
             let _exited = exited_tx;
-            let name = context.name.clone();
-            let hub = context.hub.clone();
-            let fingerprint = context.fingerprint.clone();
+            let name = config.identity.name.clone();
+            let hub = config.hubs.receiver.clone();
+            let fingerprint = config.identity.fingerprint.clone();
             let result =
-                run_phone_session(session, hello, entry, context, timings, commands_rx).await;
+                run_phone_session(session, hello, entry, config, timings, commands_rx).await;
             if let Some(hub) = hub {
                 hub.phone_disconnected(&fingerprint);
             }
@@ -1522,6 +1444,49 @@ type PhoneReader = SecureFrameReader<ReadHalf<TcpStream>>;
 /// The session's outgoing frames, written by their own task.
 type PhoneWriter = Outbox;
 
+/// An [`Outbox`] scoped to one feature's revocation tag, so feature modules
+/// cannot forget to tag queued frames or accidentally purge another feature.
+#[derive(Clone)]
+pub(crate) struct TaggedOutbox {
+    outbox: Outbox,
+    tag: &'static str,
+}
+
+impl TaggedOutbox {
+    pub fn new(outbox: Outbox, tag: &'static str) -> Self {
+        Self { outbox, tag }
+    }
+
+    pub fn control(&self, frame: Frame) -> Result<()> {
+        self.outbox
+            .control_tagged(frame, Some(self.tag))
+            .map_err(anyhow::Error::msg)
+            .context("failed to write to phone")
+    }
+
+    pub fn latest(&self, key: LatestKey, frame: Frame) -> Result<()> {
+        self.outbox
+            .latest(key, frame, Some(self.tag))
+            .map_err(anyhow::Error::msg)
+            .context("failed to write to phone")
+    }
+
+    pub fn bulk_free(&self, class: BulkClass) -> bool {
+        self.outbox.bulk_free(class)
+    }
+
+    pub fn bulk(&self, class: BulkClass, frame: Frame) -> Result<bool> {
+        self.outbox
+            .bulk(class, frame, Some(self.tag))
+            .map_err(anyhow::Error::msg)
+            .context("failed to write to phone")
+    }
+
+    pub async fn purge(&self) {
+        self.outbox.purge(self.tag).await;
+    }
+}
+
 /// Reads frames until the connection fails. Owned by the session, so
 /// dropping the session also closes the socket.
 fn spawn_phone_reader(mut reader: PhoneReader) -> (mpsc::Receiver<Result<Frame>>, AbortOnDropTask) {
@@ -1542,23 +1507,24 @@ fn spawn_phone_reader(mut reader: PhoneReader) -> (mpsc::Receiver<Result<Frame>>
 async fn pair_phone(
     frames: &mut mpsc::Receiver<Result<Frame>>,
     writer: &mut PhoneWriter,
-    context: &SessionContext,
+    config: &SessionConfig,
 ) -> Result<PinnedPhone> {
     let frame = match time::timeout(PAIR_REQUEST_TIMEOUT, frames.recv()).await {
         Ok(Some(frame)) => frame?,
         Ok(None) => anyhow::bail!("phone reader stopped"),
         Err(_) => anyhow::bail!("unpaired phone sent no pairing request"),
     };
-    let PhoneFrame::PairRequest(token) = classify_phone_frame(&frame) else {
+    let Frame::Phone(PhoneEvent::PairRequest { token }) = frame else {
         anyhow::bail!("unpaired phone sent {frame:?} instead of a pairing request");
     };
     let (reply, outcome) = oneshot::channel();
-    context
+    config
+        .hubs
         .requests
         .send(PhoneRequest::Pair {
-            name: context.name.clone(),
-            fingerprint: context.fingerprint.clone(),
-            ip: context.ip,
+            name: config.identity.name.clone(),
+            fingerprint: config.identity.fingerprint.clone(),
+            ip: config.identity.ip,
             token,
             reply,
         })
@@ -1589,9 +1555,9 @@ async fn run_phone_session(
     session: NoiseSession<TcpStream>,
     hello: Frame,
     entry: Entry,
-    context: SessionContext,
+    config: SessionConfig,
     timings: PhoneTimings,
-    mut commands: mpsc::UnboundedReceiver<PhoneCommand>,
+    commands: mpsc::UnboundedReceiver<PhoneCommand>,
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
     socket2::SockRef::from(session.get_ref())
@@ -1604,25 +1570,36 @@ async fn run_phone_session(
     // From here on, frames are queued and one task writes them in order of
     // priority, so a long write never holds up this loop.
     let (mut writer, _writer_task) = Outbox::start(writer);
-    let mut written = writer.progress();
-    let mut phone = match entry {
+    let phone = match entry {
         Entry::Pinned(phone) => phone,
-        Entry::Pairing => pair_phone(&mut frames, &mut writer, &context).await?,
+        Entry::Pairing => pair_phone(&mut frames, &mut writer, &config).await?,
     };
-    if let Some(hub) = &context.hub {
+    run_admitted_session(frames, writer, commands, phone, config, timings).await
+}
+
+async fn run_admitted_session(
+    mut frames: mpsc::Receiver<Result<Frame>>,
+    mut writer: PhoneWriter,
+    mut commands: mpsc::UnboundedReceiver<PhoneCommand>,
+    mut phone: PinnedPhone,
+    config: SessionConfig,
+    timings: PhoneTimings,
+) -> Result<()> {
+    let mut written = writer.progress();
+    if let Some(hub) = &config.hubs.receiver {
         hub.phone_connected(
-            context.fingerprint.clone(),
-            context.name.clone(),
-            context.accepts_audio_invite,
+            config.identity.fingerprint.clone(),
+            config.identity.name.clone(),
+            config.negotiated.audio_invite,
             phone.grant_names(),
         );
     }
-    if context.accepts_grants {
+    if config.negotiated.grants {
         send(
             &mut writer,
             &Frame::Phone(PhoneEvent::GrantsChanged {
                 features: phone.grant_names(),
-                generation: context.grant_generation,
+                generation: config.initial_grant_generation,
             }),
         )
         .await?;
@@ -1633,7 +1610,8 @@ async fn run_phone_session(
     let mut remote: Option<crate::remote_view::RemoteView> = None;
     let mut remote_id = 0_u64;
     let mut remote_size: Option<(u16, u16)> = None;
-    let remote_clipboard = context
+    let remote_clipboard = config
+        .hubs
         .clipboard
         .as_ref()
         .filter(|_| phone.allowed_features.contains(&PhoneFeature::Clipboard))
@@ -1643,16 +1621,17 @@ async fn run_phone_session(
     let (audio_stopped_tx, mut audio_stopped) = mpsc::unbounded_channel::<(u64, String)>();
     let mut audio: Option<PhoneAudio> = None;
     let mut audio_generation = 0_u64;
-    let notifications = context.notifications.clone().filter(|_| {
+    let notifications = config.hubs.notifications.clone().filter(|_| {
         phone
             .allowed_features
             .contains(&PhoneFeature::Notifications)
     });
     if let Some(notifications) = &notifications {
-        let path = context
+        let path = config
+            .hubs
             .state_dir
             .join("phone-notifications")
-            .join(format!("{}.json", context.fingerprint.replace(':', "")));
+            .join(format!("{}.json", config.identity.fingerprint.replace(':', "")));
         if let Err(error) = notifications
             .mirror
             .lock()
@@ -1660,17 +1639,17 @@ async fn run_phone_session(
             .restore(notifications.desktop.as_ref(), &path)
             .await
         {
-            tracing::warn!(%error, phone = %context.name, "couldn't restore phone notification identities");
+            tracing::warn!(%error, phone = %config.identity.name, "couldn't restore phone notification identities");
         }
     }
     let mut shared_phone = notifications
         .as_ref()
         .and_then(|n| n.hub.as_ref())
-        .map(|hub| hub.phone_source(&context.fingerprint, &context.name));
-    let mut clipboard = match context.clipboard {
+        .map(|hub| hub.phone_source(&config.identity.fingerprint, &config.identity.name));
+    let mut clipboard = match config.hubs.clipboard {
         Some(source) if clipboard_allowed => {
             let peer = ClipboardPeerFeatures {
-                images: context.clipboard_images,
+                images: config.negotiated.clipboard_images,
                 text_chunks: false,
             };
             let policy = ClipboardPolicy::for_phone(&source.config, source.changes.phone_origin());
@@ -1679,7 +1658,7 @@ async fn run_phone_session(
             {
                 Ok(clipboard) => Some(clipboard),
                 Err(error) => {
-                    tracing::warn!(%error, phone = %context.name, "phone clipboard sync unavailable");
+                    tracing::warn!(%error, phone = %config.identity.name, "phone clipboard sync unavailable");
                     None
                 }
             }
@@ -1696,45 +1675,33 @@ async fn run_phone_session(
     let mut ping_sequence = 0_u64;
     let mut ping_sent: Option<(u64, Instant)> = None;
     let mut reported_audio: Option<AudioDirection> = None;
-    // What the phone asked for, kept while media isn't granted so a grant
-    // can start it.
-    let mut media_wanted = MediaSubscription::Off;
-    let mut media: Option<PhoneMedia> = None;
+
+    let media_sink = TaggedOutbox::new(writer.clone(), "media");
+    let mut media = MediaFeature::new(
+        config.hubs.media,
+        media_sink.clone(),
+        phone.allows(GRANT_MEDIA),
+    );
     // The phone's own players, published here while media is granted.
     let mut phone_players: Option<PhonePlayers> = None;
-    if let Some(publishing) = &context.media_reverse
+    if let Some(publishing) = &config.hubs.media_reverse
         && phone.allows(GRANT_MEDIA)
     {
-        phone_players = Some(PhonePlayers::new(&context.name, publishing.clone()));
-        writer
-            .control_tagged(phone_players::subscribe_frame(true), Some("media"))
-            .map_err(anyhow::Error::msg)?;
+        phone_players = Some(PhonePlayers::new(&config.identity.name, publishing.clone()));
+        media_sink.control(phone_players::subscribe_frame(true))?;
     }
-    let mut media_pace = time::interval(Duration::from_millis(2));
-    media_pace.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+
     // File transfer, while negotiated and granted. An unfinished send goes
     // back to the hub when the session ends, however it ends.
-    let mut files = FilesSlot(None);
-    let mut files_tick = time::interval(Duration::from_secs(1));
-    files_tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-    if let Some(hub) = &context.files
-        && phone.allows(GRANT_FILES)
-    {
-        match PhoneFiles::start(
-            hub.clone(),
-            &context.fingerprint,
-            &context.name,
-            context.files_duplicates,
-        ) {
-            Ok((started, out)) => {
-                files.0 = Some(started);
-                send_files(&writer, out.control)?;
-            }
-            Err(error) => {
-                tracing::warn!(%error, phone = %context.name, "file transfer unavailable")
-            }
-        }
-    }
+    let mut files = FilesFeature::new(
+        config.hubs.files,
+        config.identity.fingerprint.clone(),
+        config.identity.name.clone(),
+        config.negotiated.files_duplicates,
+        TaggedOutbox::new(writer.clone(), "files"),
+    );
+    files.set_granted(phone.allows(GRANT_FILES)).await?;
+
     let mut reported_view: Option<bool> = None;
     let mut reported_playing: Option<edge_control::protocol::PhoneNowPlaying> = None;
     let dead = time::sleep(timings.dead_after);
@@ -1744,22 +1711,22 @@ async fn run_phone_session(
         let audio_now = audio.as_ref().map(|running| running.direction);
         if audio_now != reported_audio {
             reported_audio = audio_now;
-            if let Some(hub) = &context.hub {
-                hub.phone_audio(&context.fingerprint, audio_now);
+            if let Some(hub) = &config.hubs.receiver {
+                hub.phone_audio(&config.identity.fingerprint, audio_now);
             }
         }
         let view_now = remote.as_ref().map(|view| view.control);
         if view_now != reported_view {
             reported_view = view_now;
-            if let Some(hub) = &context.hub {
-                hub.phone_view(&context.fingerprint, view_now);
+            if let Some(hub) = &config.hubs.receiver {
+                hub.phone_view(&config.identity.fingerprint, view_now);
             }
         }
         let playing_now = phone_players.as_ref().and_then(PhonePlayers::now_playing);
         if playing_now != reported_playing {
             reported_playing = playing_now.clone();
-            if let Some(hub) = &context.hub {
-                hub.phone_now_playing(&context.fingerprint, playing_now);
+            if let Some(hub) = &config.hubs.receiver {
+                hub.phone_now_playing(&config.identity.fingerprint, playing_now);
             }
         }
         tokio::select! {
@@ -1770,17 +1737,14 @@ async fn run_phone_session(
                 ping_sent = Some((sequence, Instant::now()));
             }
             Some(command) = commands.recv() => match command {
-                PhoneCommand::Audio(Some(direction)) if context.accepts_audio_invite => {
+                PhoneCommand::Audio(Some(direction)) if config.negotiated.audio_invite => {
                     send(&mut writer, &Frame::Phone(PhoneEvent::AudioInvite { direction })).await?;
                 }
                 PhoneCommand::Files(id, action) => {
-                    if let Some(running) = files.0.as_mut() {
-                        let out = running.act(id, action).await;
-                        send_files(&writer, out.control)?;
-                    }
+                    files.on_action(id, action).await?;
                 }
                 PhoneCommand::Audio(Some(_)) => {
-                    tracing::debug!(phone = %context.name, "phone can't be asked to start audio");
+                    tracing::debug!(phone = %config.identity.name, "phone can't be asked to start audio");
                 }
                 PhoneCommand::Audio(None) => {
                     if audio.take().is_some() {
@@ -1794,7 +1758,7 @@ async fn run_phone_session(
                     // Features from the closed enum are cached for the whole
                     // session; a change to those needs a fresh one.
                     let reconnect = updated.allowed_features != phone.allowed_features
-                        || !context.accepts_grants;
+                        || !config.negotiated.grants;
                     let media_revoked = phone.allows(GRANT_MEDIA) && !updated.allows(GRANT_MEDIA);
                     let media_granted = !phone.allows(GRANT_MEDIA) && updated.allows(GRANT_MEDIA);
                     let files_revoked = phone.allows(GRANT_FILES) && !updated.allows(GRANT_FILES);
@@ -1803,22 +1767,16 @@ async fn run_phone_session(
                     // Stop before acknowledging: nothing for it is sent after,
                     // queued or not.
                     if media_revoked {
-                        if let Some(running) = media.take() {
-                            running.stop().await;
-                        }
                         if let Some(running) = phone_players.take() {
                             running.stop().await;
                         }
-                        writer.purge("media").await;
+                        media.set_granted(false).await?;
                     }
                     if files_revoked {
-                        if let Some(running) = files.0.take() {
-                            running.revoke();
-                        }
-                        writer.purge("files").await;
+                        files.set_granted(false).await?;
                     }
-                    if let Some(hub) = &context.hub {
-                        hub.phone_grants(&context.fingerprint, phone.grant_names());
+                    if let Some(hub) = &config.hubs.receiver {
+                        hub.phone_grants(&config.identity.fingerprint, phone.grant_names());
                     }
                     if !reconnect {
                         send(&mut writer, &Frame::Phone(PhoneEvent::GrantsChanged {
@@ -1830,40 +1788,18 @@ async fn run_phone_session(
                     if let Some(done) = done {
                         done.send(()).ok();
                     }
-                    if files_granted
-                        && !reconnect
-                        && let Some(hub) = &context.files
-                    {
-                        match PhoneFiles::start(hub.clone(), &context.fingerprint, &context.name, context.files_duplicates) {
-                            Ok((started, out)) => {
-                                files.0 = Some(started);
-                                send_files(&writer, out.control)?;
-                            }
-                            Err(error) => tracing::warn!(%error, "file transfer unavailable"),
-                        }
+                    if files_granted && !reconnect {
+                        files.set_granted(true).await?;
                     }
-                    if media_granted
-                        && !reconnect
-                        && let Some(publishing) = &context.media_reverse
-                    {
-                        phone_players = Some(PhonePlayers::new(&context.name, publishing.clone()));
-                        writer
-                            .control_tagged(phone_players::subscribe_frame(true), Some("media"))
-                            .map_err(anyhow::Error::msg)?;
-                    }
-                    if media_granted
-                        && !reconnect
-                        && media_wanted != MediaSubscription::Off
-                        && let Some(hub) = &context.media
-                    {
-                        let (started, frames) = PhoneMedia::start(hub.clone(), media_wanted).await;
-                        media = Some(started);
-                        for frame in frames {
-                            send_media(&writer, frame)?;
+                    if media_granted && !reconnect {
+                        if let Some(publishing) = &config.hubs.media_reverse {
+                            phone_players = Some(PhonePlayers::new(&config.identity.name, publishing.clone()));
+                            media_sink.control(phone_players::subscribe_frame(true))?;
                         }
+                        media.set_granted(true).await?;
                     }
                     if reconnect {
-                        tracing::info!(phone = %context.name, "grants changed; closing so the phone reconnects");
+                        tracing::info!(phone = %config.identity.name, "grants changed; closing so the phone reconnects");
                         return Ok(());
                     }
                 }
@@ -1883,8 +1819,8 @@ async fn run_phone_session(
                                 match send_err {
                                     Some(error) => Err(format!("Couldn't send the clipboard: {error:#}")),
                                     None if sent => {
-                                        tracing::info!(phone = %context.name, "sent clipboard to phone on request");
-                                        Ok(format!("Sent the clipboard to {}", context.name))
+                                        tracing::info!(phone = %config.identity.name, "sent clipboard to phone on request");
+                                        Ok(format!("Sent the clipboard to {}", config.identity.name))
                                     }
                                     None => Ok("Nothing to send: the clipboard is empty, too large, or came from this phone".to_string()),
                                 }
@@ -1903,7 +1839,7 @@ async fn run_phone_session(
                     if let Some(view) = remote.take() {
                         let view_id = view.view_id;
                         view.stop().await;
-                        tracing::info!(phone = %context.name, "remote view stopped on the computer");
+                        tracing::info!(phone = %config.identity.name, "remote view stopped on the computer");
                         send(&mut writer, &Frame::Phone(PhoneEvent::RemoteViewStatus {
                             view_id,
                             active: false,
@@ -1944,7 +1880,7 @@ async fn run_phone_session(
             Some((generation, reason)) = audio_stopped.recv() => {
                 if audio.as_ref().is_some_and(|running| running.generation == generation) {
                     audio = None;
-                    tracing::info!(phone = %context.name, %reason, "phone audio ended");
+                    tracing::info!(phone = %config.identity.name, %reason, "phone audio ended");
                     send(&mut writer, &Frame::Phone(PhoneEvent::AudioStopped { reason })).await?;
                 }
             }
@@ -1952,35 +1888,10 @@ async fn run_phone_session(
                 anyhow::bail!("phone silent for {:?}", timings.dead_after);
             }
             frame = phone_player_command(&mut phone_players) => {
-                writer.control_tagged(frame, Some("media")).map_err(anyhow::Error::msg)?;
+                media_sink.control(frame)?;
             }
-            frames = media_next(&mut media) => {
-                for frame in frames {
-                    send_media(&writer, frame)?;
-                }
-            }
-            // Artwork chunks take artwork's bulk turns, one at a time.
-            _ = media_pace.tick(), if media.as_ref().is_some_and(PhoneMedia::has_art_to_send)
-                && writer.bulk_free(BulkClass::Artwork) => {
-                if let Some(frame) = media.as_mut().and_then(PhoneMedia::next_art_chunk) {
-                    send_media(&writer, frame)?;
-                }
-            }
-            _ = files_tick.tick(), if files.0.is_some() => {
-                if let Some(running) = files.0.as_mut() {
-                    let out = running.tick().await;
-                    send_files(&writer, out.control)?;
-                }
-            }
-            // File data takes the files bulk turn, when credit and pacing allow.
-            () = sleep_until_or_never(files.0.as_ref().and_then(PhoneFiles::next_data_at)),
-                if writer.bulk_free(BulkClass::Files) => {
-                if let Some(running) = files.0.as_mut()
-                    && let Some(frame) = running.next_data().await
-                {
-                    writer.bulk(BulkClass::Files, frame, Some("files")).map_err(anyhow::Error::msg)?;
-                }
-            }
+            result = media.drive() => result?,
+            result = files.drive() => result?,
             reason = writer.closed() => {
                 anyhow::bail!("couldn't write to the phone: {reason}");
             }
@@ -1988,11 +1899,11 @@ async fn run_phone_session(
             _ = written.changed() => {}
             outcome = next_clipboard_action(&mut clipboard, writer.bulk_free(BulkClass::Clipboard)) => {
                 if let Some(warning) = outcome.warning {
-                    tracing::warn!(%warning, phone = %context.name, "couldn't send clipboard to phone");
+                    tracing::warn!(%warning, phone = %config.identity.name, "couldn't send clipboard to phone");
                 }
                 for frame in outcome.frames {
                     if let Err(error) = send(&mut writer, &frame).await {
-                        tracing::warn!(%error, phone = %context.name, "couldn't send clipboard frame to phone");
+                        tracing::warn!(%error, phone = %config.identity.name, "couldn't send clipboard frame to phone");
                         if let Some(sync) = clipboard.as_mut() {
                             sync.clear_outgoing();
                         }
@@ -2000,7 +1911,7 @@ async fn run_phone_session(
                     }
                 }
                 if outcome.activity {
-                    tracing::info!(phone = %context.name, "sent clipboard to phone");
+                    tracing::info!(phone = %config.identity.name, "sent clipboard to phone");
                 }
             }
             frame = frames.recv() => {
@@ -2015,31 +1926,34 @@ async fn run_phone_session(
                 };
                 dead.as_mut().reset(Instant::now() + timings.dead_after);
                 writer.record_received(&frame);
-                match classify_phone_frame(&frame) {
-                    PhoneFrame::Heartbeat(sequence) if sequence & RECEIVER_PING_BIT == 0 => {
-                        send(&mut writer, &frame).await?;
+                if let Some(kind) = disallowed_frame_name(&frame) {
+                    anyhow::bail!("phone sent a {kind} frame, which phones may not send");
+                }
+                match frame {
+                    Frame::Heartbeat(Heartbeat { sequence }) if sequence & RECEIVER_PING_BIT == 0 => {
+                        send(&mut writer, &Frame::Heartbeat(Heartbeat { sequence })).await?;
                     }
-                    PhoneFrame::Heartbeat(sequence) => {
+                    Frame::Heartbeat(Heartbeat { sequence }) => {
                         if let Some((sent_sequence, sent)) = ping_sent
                             && sent_sequence == sequence
                         {
                             ping_sent = None;
                             if measured_ping_interval().is_some() {
                                 tracing::info!(
-                                    phone = %context.name,
+                                    phone = %config.identity.name,
                                     rtt_ms = format!("{:.1}", sent.elapsed().as_secs_f64() * 1000.0),
                                     "phone round trip"
                                 );
                             }
-                            if let Some(hub) = &context.hub {
-                                hub.phone_round_trip(&context.fingerprint, sent.elapsed());
+                            if let Some(hub) = &config.hubs.receiver {
+                                hub.phone_round_trip(&config.identity.fingerprint, sent.elapsed());
                             }
                         }
                     }
-                    PhoneFrame::Error => tracing::warn!(?frame, "phone reported an error"),
-                    PhoneFrame::Notification => {
-                        let (Some(notifications), Frame::Notification(event)) = (&notifications, frame) else {
-                            tracing::debug!(phone = %context.name, "ignored notification from a phone without notification access");
+                    Frame::Error(error) => tracing::warn!(?error, "phone reported an error"),
+                    Frame::Notification(event) => {
+                        let Some(notifications) = &notifications else {
+                            tracing::debug!(phone = %config.identity.name, "ignored notification from a phone without notification access");
                             continue;
                         };
                         if let Some(source) = &mut shared_phone {
@@ -2048,7 +1962,7 @@ async fn run_phone_session(
                             let imported = match source.apply_and_deliver(event, notifications.desktop.as_ref()).await {
                                 Ok(()) => true,
                                 Err(error) => {
-                                    tracing::warn!(%error, phone = %context.name, "phone notification history needs attention");
+                                    tracing::warn!(%error, phone = %config.identity.name, "phone notification history needs attention");
                                     false
                                 }
                             };
@@ -2058,36 +1972,36 @@ async fn run_phone_session(
                             }
                         } else {
                             let mut mirror = notifications.mirror.lock().await;
-                            if let Err(error) = mirror.apply(event, notifications.desktop.as_ref(), &context.name).await {
-                                tracing::warn!(%error, phone = %context.name, "couldn't show phone notification");
+                            if let Err(error) = mirror.apply(event, notifications.desktop.as_ref(), &config.identity.name).await {
+                                tracing::warn!(%error, phone = %config.identity.name, "couldn't show phone notification");
                             }
                         }
                     }
-                    PhoneFrame::Clipboard => {
-                        let (Some(sync), Frame::Clipboard(event)) = (clipboard.as_mut(), frame) else {
-                            tracing::debug!(phone = %context.name, "ignored clipboard from a phone without clipboard access");
+                    Frame::Clipboard(event) => {
+                        let Some(sync) = clipboard.as_mut() else {
+                            tracing::debug!(phone = %config.identity.name, "ignored clipboard from a phone without clipboard access");
                             continue;
                         };
                         let outcome = sync.handle_incoming(event, false).await;
                         if let Some(warning) = outcome.warning {
-                            tracing::warn!(%warning, phone = %context.name, "couldn't apply clipboard from phone");
+                            tracing::warn!(%warning, phone = %config.identity.name, "couldn't apply clipboard from phone");
                         }
                         for frame in outcome.frames {
                             if let Err(error) = send(&mut writer, &frame).await {
-                                tracing::warn!(%error, phone = %context.name, "couldn't send clipboard reply to phone");
+                                tracing::warn!(%error, phone = %config.identity.name, "couldn't send clipboard reply to phone");
                                 sync.clear_outgoing();
                                 break;
                             }
                         }
                         if outcome.activity {
-                            tracing::info!(phone = %context.name, "updated clipboard from phone");
+                            tracing::info!(phone = %config.identity.name, "updated clipboard from phone");
                         }
                     }
                     // Already pinned: the phone missed our earlier reply.
-                    PhoneFrame::PairRequest(_) => {
+                    Frame::Phone(PhoneEvent::PairRequest { .. }) => {
                         send(&mut writer, &Frame::Phone(PhoneEvent::PairAccepted)).await?;
                     }
-                    PhoneFrame::AudioRequest(direction, udp_port) => {
+                    Frame::Phone(PhoneEvent::AudioRequest { direction, udp_port }) => {
                         // One direction at a time: whatever ran stops first.
                         audio = None;
                         let Some(direction) = direction else { continue };
@@ -2101,17 +2015,17 @@ async fn run_phone_session(
                         audio_generation += 1;
                         let (start, running) = phone_audio::start(
                             direction,
-                            SocketAddr::new(context.ip, udp_port),
-                            context.state_dir.clone(),
+                            SocketAddr::new(config.identity.ip, udp_port),
+                            config.hubs.state_dir.clone(),
                             audio_generation,
                             audio_stopped_tx.clone(),
                         );
                         send(&mut writer, &start).await?;
-                        tracing::info!(phone = %context.name, ?direction, "phone audio starting");
+                        tracing::info!(phone = %config.identity.name, ?direction, "phone audio starting");
                         audio = Some(running);
                     }
-                    PhoneFrame::RemoteRequest(view_id, enabled, control) => {
-                        anyhow::ensure!(context.accepts_remote_view, "remote view was not negotiated");
+                    Frame::Phone(PhoneEvent::RemoteViewRequest { view_id, enabled, control }) => {
+                        anyhow::ensure!(config.negotiated.remote_view, "remote view was not negotiated");
                         if view_id <= remote_id { continue; }
                         remote_id = view_id;
                         if let Some(old) = remote.take() { old.stop().await; }
@@ -2123,10 +2037,10 @@ async fn run_phone_session(
                             } else if control {
                                 if !phone.allowed_features.contains(&PhoneFeature::RemoteInput) {
                                     error = Some("Touch control permission is not granted to this phone".to_string());
-                                } else if context.hub.as_ref().is_none_or(ReceiverHub::remote_input_busy) {
+                                } else if config.hubs.receiver.as_ref().is_none_or(ReceiverHub::remote_input_busy) {
                                     error = Some("The computer is under KVM control or its control state is unavailable".into());
                                 } else {
-                                    match context.remote_owner.clone().try_lock_owned() {
+                                    match config.hubs.remote_owner.clone().try_lock_owned() {
                                         Ok(guard) => owner = Some(guard),
                                         Err(_) => error = Some("Another phone is controlling the computer".into()),
                                     }
@@ -2135,23 +2049,23 @@ async fn run_phone_session(
                         }
                         let active = enabled && error.is_none();
                         send(&mut writer, &Frame::Phone(PhoneEvent::RemoteViewStatus { view_id, active, control: active && control, error })).await?;
-                        if active { remote = Some(crate::remote_view::RemoteView::start(view_id, control, remote_clipboard.clone(), owner, context.hub.as_ref().map(ReceiverHub::subscribe), context.accepts_remote_chunks, remote_size, context.accepts_remote_video)); }
+                        if active { remote = Some(crate::remote_view::RemoteView::start(view_id, control, remote_clipboard.clone(), owner, config.hubs.receiver.as_ref().map(ReceiverHub::subscribe), config.negotiated.remote_chunks, remote_size, config.negotiated.remote_video)); }
                     }
-                    PhoneFrame::RemoteSize(width, height) => {
-                        anyhow::ensure!(context.accepts_remote_chunks, "remote view chunks were not negotiated");
+                    Frame::Phone(PhoneEvent::RemoteViewSize { width, height }) => {
+                        anyhow::ensure!(config.negotiated.remote_chunks, "remote view chunks were not negotiated");
                         remote_size = Some((width, height));
                         if let Some(view) = &remote { view.resize(width, height); }
                     }
-                    PhoneFrame::RemoteKeyframe(view_id) => {
-                        anyhow::ensure!(context.accepts_remote_video, "remote video was not negotiated");
+                    Frame::Phone(PhoneEvent::RemoteVideoKeyframe { view_id }) => {
+                        anyhow::ensure!(config.negotiated.remote_video, "remote video was not negotiated");
                         if let Some(view) = &remote && view.view_id == view_id { view.keyframe(); }
                     }
-                    PhoneFrame::RemoteMode(view_id, media) => {
-                        anyhow::ensure!(context.accepts_video_modes, "video modes were not negotiated");
+                    Frame::Phone(PhoneEvent::RemoteVideoMode { view_id, media }) => {
+                        anyhow::ensure!(config.negotiated.video_modes, "video modes were not negotiated");
                         if let Some(view) = &remote && view.view_id == view_id { view.set_mode(media); }
                     }
-                    PhoneFrame::RemoteUdpOffer(view_id, udp_port) => {
-                        anyhow::ensure!(context.accepts_video_udp, "remote video over UDP was not negotiated");
+                    Frame::Phone(PhoneEvent::RemoteVideoUdpOffer { view_id, udp_port }) => {
+                        anyhow::ensure!(config.negotiated.video_udp, "remote video over UDP was not negotiated");
                         // Only for the current video view; a stale offer is dropped.
                         if let Some(view) = &remote && view.view_id == view_id && view.video {
                             let keys = edge_video::Keys::generate();
@@ -2161,16 +2075,16 @@ async fn run_phone_session(
                                 session_salt: keys.salt,
                                 session_key: keys.key,
                             })).await?;
-                            view.udp(SocketAddr::new(context.ip, udp_port), keys);
+                            view.udp(SocketAddr::new(config.identity.ip, udp_port), keys);
                         }
                     }
-                    PhoneFrame::RemoteAck(view_id, frame_id) => {
-                        anyhow::ensure!(context.accepts_remote_view, "remote view was not negotiated");
+                    Frame::Phone(PhoneEvent::RemoteViewAck { view_id, frame_id }) => {
+                        anyhow::ensure!(config.negotiated.remote_view, "remote view was not negotiated");
                         if let Some(view) = &remote && view.view_id == view_id { view.ack(frame_id); }
                     }
-                    PhoneFrame::RemoteInput(view_id, frame_id, action) => {
-                        anyhow::ensure!(context.accepts_remote_view, "remote view was not negotiated");
-                        let result = if context.hub.as_ref().is_none_or(ReceiverHub::remote_input_busy) {
+                    Frame::Phone(PhoneEvent::RemoteViewInput { view_id, frame_id, action }) => {
+                        anyhow::ensure!(config.negotiated.remote_view, "remote view was not negotiated");
+                        let result = if config.hubs.receiver.as_ref().is_none_or(ReceiverHub::remote_input_busy) {
                             Err(anyhow::anyhow!("Computer control is currently unavailable"))
                         } else {
                             remote.as_ref().filter(|v| v.view_id == view_id)
@@ -2179,9 +2093,9 @@ async fn run_phone_session(
                         };
                         if let Err(error) = result { send(&mut writer, &Frame::Phone(PhoneEvent::RemoteViewInputResult { view_id, error: Some(error.to_string()) })).await?; }
                     }
-                    PhoneFrame::WindowFocusSubscribe(enabled) => {
+                    Frame::Phone(PhoneEvent::WindowFocusSubscribe { enabled }) => {
                         // Never send an unfamiliar variant to an old phone.
-                        anyhow::ensure!(context.accepts_window_focus, "window focus was not negotiated");
+                        anyhow::ensure!(config.negotiated.window_focus, "window focus was not negotiated");
                         if !enabled {
                             focus = None;
                             focus_sequence = 0;
@@ -2198,131 +2112,89 @@ async fn run_phone_session(
                             focus = Some(crate::phone_window_focus::Tracker::start());
                         }
                     }
-                    PhoneFrame::AudioStopped => audio = None,
-                    PhoneFrame::File(event) => {
-                        let event = *event;
-                        anyhow::ensure!(context.files.is_some(), "file transfer was not negotiated");
-                        match files.0.as_mut() {
-                            Some(running) => {
-                                let out = running.handle(event).await;
-                                send_files(&writer, out.control)?;
-                            }
-                            // Not granted: refuse offers, ignore the rest.
-                            None => {
-                                if let PhoneEvent::FileOfferEnd { transfer_id } = event {
-                                    send(&mut writer, &Frame::Phone(PhoneEvent::FileDecision {
-                                        transfer_id,
-                                        outcome: FileDecisionOutcome::Rejected(FileRejection::NotPermitted),
-                                    })).await?;
-                                }
-                            }
-                        }
+                    Frame::Phone(PhoneEvent::AudioStopped { .. }) => audio = None,
+                    Frame::Phone(
+                        event @ (PhoneEvent::FilesInfo { .. }
+                        | PhoneEvent::FileOfferStart { .. }
+                        | PhoneEvent::FileOfferPage { .. }
+                        | PhoneEvent::FileOfferEnd { .. }
+                        | PhoneEvent::FileDecision { .. }
+                        | PhoneEvent::FileReplayPage { .. }
+                        | PhoneEvent::FileReplayEnd { .. }
+                        | PhoneEvent::FileCredit { .. }
+                        | PhoneEvent::FileChunk { .. }
+                        | PhoneEvent::FileDone { .. }
+                        | PhoneEvent::FileResult { .. }
+                        | PhoneEvent::FileCancel { .. }
+                        | PhoneEvent::FileProbe { .. }
+                        | PhoneEvent::FileProbeAck { .. }),
+                    ) => {
+                        files.on_event(event).await?;
                     }
-                    PhoneFrame::MediaSubscribe(mode) => {
-                        let Some(hub) = &context.media else {
-                            anyhow::bail!("media remote was not negotiated");
-                        };
-                        media_wanted = mode;
-                        if mode == MediaSubscription::Off || !phone.allows(GRANT_MEDIA) {
-                            if let Some(running) = media.take() {
-                                running.stop().await;
-                            }
-                            continue;
-                        }
-                        let frames = match &mut media {
-                            Some(running) => running.subscribe(mode),
-                            None => {
-                                let (started, frames) = PhoneMedia::start(hub.clone(), mode).await;
-                                media = Some(started);
-                                frames
-                            }
-                        };
-                        for frame in frames {
-                            send_media(&writer, frame)?;
-                        }
+                    Frame::Phone(PhoneEvent::MediaSubscribe { mode }) => {
+                        media.on_subscribe(mode).await?;
                     }
-                    PhoneFrame::MediaArtworkRequest(hash) => {
-                        anyhow::ensure!(context.media.is_some(), "media remote was not negotiated");
-                        if let Some(running) = &mut media {
-                            running.resend_art(&hash);
-                        }
+                    Frame::Phone(PhoneEvent::MediaArtworkRequest { hash }) => {
+                        media.on_artwork_request(hash)?;
                     }
-                    PhoneFrame::MediaCommand(request_id, player_id, command) => {
-                        anyhow::ensure!(context.media.is_some(), "media remote was not negotiated");
-                        let refused = if !phone.allows(GRANT_MEDIA) {
-                            Some(phone_media::result_frame(
-                                request_id,
-                                Err(edge_media::CommandError::PermissionDenied),
-                            ))
-                        } else if let Some(running) = &mut media {
-                            running.command(request_id, player_id, command, std::time::Instant::now())
-                        } else {
-                            Some(phone_media::result_frame(
-                                request_id,
-                                Err(edge_media::CommandError::UnknownPlayer),
-                            ))
-                        };
-                        if let Some(frame) = refused {
-                            send(&mut writer, &frame).await?;
-                        }
+                    Frame::Phone(PhoneEvent::MediaCommand {
+                        request_id,
+                        player_id,
+                        command,
+                    }) => {
+                        media.on_command(request_id, player_id, command)?;
                     }
-                    PhoneFrame::PhoneMedia(event) => {
+                    Frame::Phone(
+                        event @ (PhoneEvent::MediaSnapshot { .. }
+                        | PhoneEvent::MediaState { .. }
+                        | PhoneEvent::MediaArtwork { .. }
+                        | PhoneEvent::MediaCommandResult { .. }),
+                    ) => {
                         anyhow::ensure!(
-                            context.media_reverse.is_some(),
+                            config.hubs.media_reverse.is_some(),
                             "phone media was not negotiated"
                         );
                         // Frames already on their way when media was revoked
                         // are dropped.
                         if let Some(players) = &mut phone_players {
-                            players.apply(*event).await;
+                            players.apply(event).await;
                         }
                     }
-                    PhoneFrame::Unpair => {
-                        context
+                    Frame::Phone(PhoneEvent::Unpair) => {
+                        config
+                            .hubs
                             .requests
                             .send(PhoneRequest::Forget {
-                                name: context.name.clone(),
-                                fingerprint: context.fingerprint.clone(),
+                                name: config.identity.name.clone(),
+                                fingerprint: config.identity.fingerprint.clone(),
                             })
                             .ok();
                         return Ok(());
                     }
-                    PhoneFrame::NotAllowed(kind) => {
-                        anyhow::bail!("phone sent a {kind} frame, which phones may not send");
-                    }
+                    Frame::NotificationSync(_)
+                    | Frame::Hello(_)
+                    | Frame::ScreenInfo(_)
+                    | Frame::Input(_)
+                    | Frame::Control(_)
+                    | Frame::Audio(_)
+                    | Frame::Pairing(_)
+                    | Frame::Role(_)
+                    | Frame::Phone(
+                        PhoneEvent::PairAccepted
+                        | PhoneEvent::AudioStart { .. }
+                        | PhoneEvent::AudioInvite { .. }
+                        | PhoneEvent::WindowFocusUpdate { .. }
+                        | PhoneEvent::RemoteVideoUdpStart { .. }
+                        | PhoneEvent::GrantsChanged { .. }
+                        | PhoneEvent::RemoteViewFrame(_)
+                        | PhoneEvent::RemoteViewFrameChunk { .. }
+                        | PhoneEvent::RemoteVideoFrame { .. }
+                        | PhoneEvent::RemoteViewStatus { .. }
+                        | PhoneEvent::RemoteViewInputResult { .. },
+                    ) => unreachable!("checked by disallowed_frame_name above"),
                 }
             }
         }
-    }
-}
-
-/// Holds the session's file transfers; hands an unfinished send back to the
-/// hub when the session ends.
-struct FilesSlot(Option<PhoneFiles>);
-
-impl Drop for FilesSlot {
-    fn drop(&mut self) {
-        if let Some(files) = self.0.take() {
-            files.stop();
-        }
-    }
-}
-
-/// File control frames, tagged so a revocation drops them.
-fn send_files(writer: &PhoneWriter, frames: Vec<Frame>) -> Result<()> {
-    for frame in frames {
-        writer
-            .control_tagged(frame, Some("files"))
-            .map_err(anyhow::Error::msg)
-            .context("failed to write to phone")?;
-    }
-    Ok(())
-}
-
-async fn sleep_until_or_never(at: Option<std::time::Instant>) {
-    match at {
-        Some(at) => time::sleep_until(Instant::from_std(at)).await,
-        None => std::future::pending().await,
     }
 }
 
@@ -2334,33 +2206,9 @@ async fn phone_player_command(players: &mut Option<PhonePlayers>) -> Frame {
     }
 }
 
-async fn media_next(media: &mut Option<PhoneMedia>) -> Vec<Frame> {
-    match media {
-        Some(media) => media.next().await,
-        None => std::future::pending().await,
-    }
-}
-
 async fn send(writer: &mut PhoneWriter, frame: &Frame) -> Result<()> {
     writer
         .control(frame.clone())
-        .map_err(anyhow::Error::msg)
-        .context("failed to write to phone")
-}
-
-/// Media frames: state as latest-value per player, artwork in its bulk
-/// turn, the rest as control; all tagged so a revocation can drop them.
-fn send_media(writer: &PhoneWriter, frame: Frame) -> Result<()> {
-    let queued = match &frame {
-        Frame::Phone(PhoneEvent::MediaState { state, .. }) => {
-            writer.latest(("media-state", state.player_id), frame, Some("media"))
-        }
-        Frame::Phone(PhoneEvent::MediaArtwork { .. }) => writer
-            .bulk(BulkClass::Artwork, frame, Some("media"))
-            .map(drop),
-        _ => writer.control_tagged(frame, Some("media")),
-    };
-    queued
         .map_err(anyhow::Error::msg)
         .context("failed to write to phone")
 }
@@ -2417,34 +2265,29 @@ pub(crate) async fn assert_history_failure_keeps_phone_connected(
             fingerprint: identity.fingerprint(),
         }
         .frame(false, true, false);
-        let context = SessionContext {
-            name: "Overflow phone".into(),
-            fingerprint: fingerprint.clone(),
-            ip: "127.0.0.1".parse().unwrap(),
-            requests,
-            clipboard: None,
-            clipboard_images: false,
-            notifications: Some(SessionNotifications {
-                desktop,
-                mirror: Arc::default(),
-                hub: Some(hub),
-            }),
-            state_dir,
-            accepts_audio_invite: false,
-            accepts_window_focus: false,
-            accepts_remote_view: false,
-            accepts_remote_chunks: false,
-            accepts_remote_video: false,
-            accepts_video_modes: false,
-            accepts_video_udp: false,
-            accepts_grants: false,
-            grant_generation: 0,
-            media: None,
-            media_reverse: None,
-            files: None,
-            files_duplicates: false,
-            remote_owner: Arc::default(),
-            hub: None,
+        let config = SessionConfig {
+            identity: PhoneIdentity {
+                name: "Overflow phone".into(),
+                fingerprint: fingerprint.clone(),
+                ip: "127.0.0.1".parse().unwrap(),
+            },
+            negotiated: NegotiatedFeatures::default(),
+            hubs: SessionHubs {
+                requests,
+                clipboard: None,
+                notifications: Some(SessionNotifications {
+                    desktop,
+                    mirror: Arc::default(),
+                    hub: Some(hub),
+                }),
+                state_dir,
+                media: None,
+                media_reverse: None,
+                files: None,
+                remote_owner: Arc::default(),
+                receiver: None,
+            },
+            initial_grant_generation: 0,
         };
         let (_commands, commands) = mpsc::unbounded_channel();
         let _ = run_phone_session(
@@ -2455,7 +2298,7 @@ pub(crate) async fn assert_history_failure_keeps_phone_connected(
                 allowed_features: PhoneFeature::all(),
                 extra_features: std::collections::BTreeSet::new(),
             }),
-            context,
+            config,
             PhoneTimings::DEFAULT,
             commands,
         )
@@ -2512,7 +2355,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     use edge_crypto::{IdentityKey, PhoneFeature, accept_noise_session, initiate_noise_session};
-    use edge_protocol::{ControlEvent, Edge, InputEvent, RemoteError};
+    use edge_protocol::{
+        ControlEvent, Edge, FileDecisionOutcome, FileRejection, InputEvent, MediaSubscription,
+        RemoteError,
+    };
     use tokio::net::TcpListener;
 
     use super::*;
@@ -2610,13 +2456,13 @@ mod tests {
         ];
         for frame in not_allowed {
             assert!(
-                matches!(classify_phone_frame(&frame), PhoneFrame::NotAllowed(_)),
+                disallowed_frame_name(&frame).is_some(),
                 "{frame:?}"
             );
         }
         assert_eq!(
-            classify_phone_frame(&Frame::Heartbeat(Heartbeat { sequence: 4 })),
-            PhoneFrame::Heartbeat(4)
+            disallowed_frame_name(&Frame::Heartbeat(Heartbeat { sequence: 4 })),
+            None
         );
     }
 
@@ -2675,33 +2521,32 @@ mod tests {
                 fingerprint: receiver_identity.fingerprint(),
             }
             .frame(false, false, false);
-            let context = SessionContext {
-                name: "Pixel".to_string(),
-                fingerprint: "phone".to_string(),
-                ip: "127.0.0.1".parse().unwrap(),
-                requests: requests_tx,
-                clipboard: None,
-                clipboard_images: false,
-                notifications: None,
-                state_dir: std::env::temp_dir(),
-                accepts_audio_invite: false,
-                accepts_window_focus,
-                accepts_remote_view,
-                accepts_remote_chunks: false,
-                accepts_remote_video: false,
-                accepts_video_modes: false,
-                accepts_video_udp: false,
-                accepts_grants: false,
-                grant_generation: 0,
-                media: None,
-                media_reverse: None,
-                files: None,
-                files_duplicates: false,
-                remote_owner: Arc::default(),
-                hub: None,
+            let config = SessionConfig {
+                identity: PhoneIdentity {
+                    name: "Pixel".to_string(),
+                    fingerprint: "phone".to_string(),
+                    ip: "127.0.0.1".parse().unwrap(),
+                },
+                negotiated: NegotiatedFeatures {
+                    window_focus: accepts_window_focus,
+                    remote_view: accepts_remote_view,
+                    ..NegotiatedFeatures::default()
+                },
+                hubs: SessionHubs {
+                    requests: requests_tx,
+                    clipboard: None,
+                    notifications: None,
+                    state_dir: std::env::temp_dir(),
+                    media: None,
+                    media_reverse: None,
+                    files: None,
+                    remote_owner: Arc::default(),
+                    receiver: None,
+                },
+                initial_grant_generation: 0,
             };
             let (_commands, commands) = mpsc::unbounded_channel();
-            let result = run_phone_session(session, hello, entry, context, timings, commands).await;
+            let result = run_phone_session(session, hello, entry, config, timings, commands).await;
             let summary = match &result {
                 Ok(()) => Ok(()),
                 Err(error) => Err(anyhow::anyhow!("{error:#}")),
@@ -3200,14 +3045,14 @@ mod tests {
             other => panic!("expected permission refusal, got {other:?}"),
         }
         // Metadata permission never admits input or receiver-only focus updates.
-        assert!(matches!(
-            classify_phone_frame(&Frame::Phone(PhoneEvent::WindowFocusUpdate {
+        assert!(
+            disallowed_frame_name(&Frame::Phone(PhoneEvent::WindowFocusUpdate {
                 sequence: 1,
                 sampled_at_ms: 0,
                 state: WindowFocusState::NoWindow,
-            })),
-            PhoneFrame::NotAllowed(_)
-        ));
+            }))
+            .is_some()
+        );
     }
 
     #[tokio::test]
@@ -3322,15 +3167,15 @@ mod tests {
             }) => assert!(reason.contains("Touch control permission")),
             other => panic!("expected input permission refusal, got {other:?}"),
         }
-        assert!(matches!(
-            classify_phone_frame(&Frame::Phone(PhoneEvent::RemoteViewStatus {
+        assert!(
+            disallowed_frame_name(&Frame::Phone(PhoneEvent::RemoteViewStatus {
                 view_id: 1,
                 active: true,
                 control: true,
                 error: None
-            })),
-            PhoneFrame::NotAllowed(_)
-        ));
+            }))
+            .is_some()
+        );
     }
 
     #[tokio::test]
@@ -3354,15 +3199,24 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(matches!(
-                next_frame(&mut session.phone).await,
-                Frame::Phone(PhoneEvent::RemoteViewStatus {
-                    view_id: received,
-                    active: true,
-                    control: false,
-                    error: None,
-                }) if received == view_id
-            ));
+            loop {
+                match next_frame(&mut session.phone).await {
+                    Frame::Phone(PhoneEvent::RemoteViewStatus {
+                        view_id: received,
+                        active: true,
+                        control: false,
+                        error: None,
+                    }) if received == view_id => break,
+                    // Headless runners without Hyprland may emit a capture error
+                    // for the previous view before the replacement arrives.
+                    Frame::Phone(PhoneEvent::RemoteViewStatus {
+                        view_id: received,
+                        error: Some(_),
+                        ..
+                    }) if received < view_id => {}
+                    other => panic!("expected active status for view {view_id}, got {other:?}"),
+                }
+            }
         }
         write_secure_frame(
             &mut session.phone,
@@ -3374,15 +3228,22 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(matches!(
-            next_frame(&mut session.phone).await,
-            Frame::Phone(PhoneEvent::RemoteViewStatus {
-                view_id: 3,
-                active: false,
-                control: false,
-                error: None,
-            })
-        ));
+        loop {
+            match next_frame(&mut session.phone).await {
+                Frame::Phone(PhoneEvent::RemoteViewStatus {
+                    view_id: 3,
+                    active: false,
+                    control: false,
+                    error: None,
+                }) => break,
+                Frame::Phone(PhoneEvent::RemoteViewStatus {
+                    view_id: 2,
+                    error: Some(_),
+                    ..
+                }) => {}
+                other => panic!("expected inactive status for view 3, got {other:?}"),
+            }
+        }
         drop(session.phone);
         time::timeout(Duration::from_secs(5), session.ended)
             .await
@@ -4506,5 +4367,149 @@ mod tests {
         })
         .await;
         assert!(quiet.is_err(), "file frame after revocation: {quiet:?}");
+    }
+
+    #[tokio::test]
+    async fn admitted_session_revokes_files_and_media_in_process_without_transport() {
+        use edge_protocol::{FileDecisionOutcome, FileRejection, outbox::FrameWrite};
+
+        struct RecordingWriter(mpsc::UnboundedSender<Frame>);
+        impl FrameWrite for RecordingWriter {
+            async fn write_frame(&mut self, frame: &Frame) -> Result<(), String> {
+                self.0.send(frame.clone()).map_err(|e| e.to_string())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = files_hub(dir.path());
+        let (in_tx, in_rx) = mpsc::channel(16);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (outbox, _outbox_task) = Outbox::start(RecordingWriter(out_tx));
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (req_tx, _req_rx) = mpsc::unbounded_channel();
+
+        let initial_phone = PinnedPhone::new(
+            "fp-inproc",
+            BTreeSet::new(),
+            BTreeSet::from([GRANT_FILES.to_string(), GRANT_MEDIA.to_string()]),
+        );
+        let config = SessionConfig {
+            identity: PhoneIdentity {
+                name: "InProcPhone".into(),
+                fingerprint: "fp-inproc".into(),
+                ip: "127.0.0.1".parse().unwrap(),
+            },
+            negotiated: NegotiatedFeatures {
+                grants: true,
+                files_duplicates: true,
+                ..NegotiatedFeatures::default()
+            },
+            hubs: SessionHubs {
+                requests: req_tx,
+                clipboard: None,
+                notifications: None,
+                state_dir: dir.path().to_path_buf(),
+                media: Some(MediaHub::new(None)),
+                media_reverse: None,
+                files: Some(hub),
+                remote_owner: Arc::default(),
+                receiver: None,
+            },
+            initial_grant_generation: 1,
+        };
+
+        let task = tokio::spawn(async move {
+            let _ = run_admitted_session(
+                in_rx,
+                outbox,
+                cmd_rx,
+                initial_phone,
+                config,
+                PhoneTimings::DEFAULT,
+            )
+            .await;
+        });
+        let _guard = AbortOnDropTask(task);
+
+        // Startup emits GrantsChanged(gen=1) and FilesInfo.
+        let first = time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            first,
+            Frame::Phone(PhoneEvent::GrantsChanged { generation: 1, .. })
+        ));
+        let second = time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(second, Frame::Phone(PhoneEvent::FilesInfo { .. })));
+
+        // Revoke both files and media live -> `done` fires after purge and GrantsChanged(gen=2).
+        let (done_tx, done_rx) = oneshot::channel();
+        cmd_tx
+            .send(PhoneCommand::Grants {
+                phone: PinnedPhone::new("fp-inproc", BTreeSet::new(), BTreeSet::new()),
+                generation: 2,
+                done: Some(done_tx),
+            })
+            .unwrap();
+        time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let revoked_grants = loop {
+            let frame = time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let Frame::Phone(PhoneEvent::GrantsChanged {
+                features,
+                generation: 2,
+            }) = frame
+            {
+                break features;
+            }
+        };
+        assert!(!revoked_grants.contains(&GRANT_FILES.to_string()));
+        assert!(!revoked_grants.contains(&GRANT_MEDIA.to_string()));
+
+        // Post-revocation FileOfferEnd -> Rejected(NotPermitted), MediaCommand -> PermissionDenied.
+        in_tx
+            .send(Ok(Frame::Phone(PhoneEvent::FileOfferEnd {
+                transfer_id: [3; 16],
+            })))
+            .await
+            .unwrap();
+        in_tx
+            .send(Ok(Frame::Phone(PhoneEvent::MediaCommand {
+                request_id: 42,
+                player_id: 1,
+                command: MediaCommandKind::Play,
+            })))
+            .await
+            .unwrap();
+
+        let mut saw_file_reject = false;
+        let mut saw_media_deny = false;
+        while !(saw_file_reject && saw_media_deny) {
+            let frame = time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match frame {
+                Frame::Phone(PhoneEvent::FileDecision {
+                    transfer_id,
+                    outcome: FileDecisionOutcome::Rejected(FileRejection::NotPermitted),
+                }) if transfer_id == [3; 16] => saw_file_reject = true,
+                Frame::Phone(PhoneEvent::MediaCommandResult {
+                    request_id: 42,
+                    error: Some(edge_protocol::MediaCommandError::PermissionDenied),
+                }) => saw_media_deny = true,
+                _ => {}
+            }
+        }
     }
 }

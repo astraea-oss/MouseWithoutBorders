@@ -30,6 +30,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Identifies the backend instance a UI is attached to, so a UI started from
 /// one portable folder never silently drives a backend from another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Hello {
     pub protocol: u32,
     /// The backend's `CARGO_PKG_VERSION`.
@@ -53,6 +54,7 @@ pub struct ClientMessage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     /// Reply [`Reply::Snapshot`], then push events on this connection.
@@ -119,6 +121,7 @@ pub enum Request {
     /// (`PhoneState::now_playing`).
     PhoneMediaCommand {
         fingerprint: String,
+        #[cfg_attr(feature = "ts", ts(type = "number"))]
         player_id: u64,
         action: PhoneMediaAction,
     },
@@ -165,6 +168,7 @@ pub enum Request {
 /// A control for a phone's media player. Play and Pause are separate, so a
 /// late state can't turn a press into the opposite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum PhoneMediaAction {
     Play,
@@ -176,7 +180,9 @@ pub enum PhoneMediaAction {
 /// What's playing on a phone, from its most relevant player: the one
 /// playing, or else the one that changed last.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PhoneNowPlaying {
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub player_id: u64,
     /// The app playing it, as the phone names it.
     pub app: String,
@@ -192,6 +198,7 @@ pub struct PhoneNowPlaying {
 
 /// Which kind of paired device a grant query addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceKind {
     Phone,
@@ -200,6 +207,7 @@ pub enum DeviceKind {
 
 /// What a paired computer can be allowed to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum PeerGrant {
     /// Send and receive files.
@@ -208,6 +216,7 @@ pub enum PeerGrant {
 
 /// A paired phone or computer's resolved identity and grant states.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct DeviceGrants {
     pub name: String,
     pub fingerprint: String,
@@ -218,6 +227,7 @@ pub struct DeviceGrants {
 /// What a phone can be allowed to use, beyond the basics every paired phone
 /// gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum PhoneGrant {
     /// Control this computer's media players.
@@ -227,6 +237,7 @@ pub enum PhoneGrant {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum TransferAction {
     Accept,
@@ -237,6 +248,7 @@ pub enum TransferAction {
 /// A file transfer with a phone, as the UI shows it. Files go in order, so a
 /// file's progress follows from `sizes` and `done_bytes`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct FileTransfer {
     /// Hex.
     pub id: String,
@@ -251,12 +263,15 @@ pub struct FileTransfer {
     pub state: String,
     pub files: Vec<String>,
     #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "Array<number>"))]
     pub sizes: Vec<u64>,
     /// Incoming files that were already here, byte for byte, and kept
     /// instead of saved again.
     #[serde(default)]
     pub duplicates: u32,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub done_bytes: u64,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub total_bytes: u64,
     /// Where an incoming transfer's files are saved.
     #[serde(default)]
@@ -264,6 +279,7 @@ pub struct FileTransfer {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum Controller {
     /// This computer's mouse and keyboard drive the other computer.
@@ -273,6 +289,7 @@ pub enum Controller {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AudioTarget {
     Off,
@@ -312,6 +329,7 @@ pub enum Outcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
     Done,
@@ -358,6 +376,7 @@ pub struct ControlError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
     /// Not possible right now (no computer connected, a switch in progress…).
@@ -412,12 +431,15 @@ pub enum Event {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PhonePairingOffer {
     pub uri: String,
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
     pub expires_in_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum PhonePairingUpdate {
     Paired {
@@ -428,6 +450,7 @@ pub enum PhonePairingUpdate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum LinkState {
     Starting,
@@ -441,9 +464,11 @@ pub enum LinkState {
 
 /// Everything Home shows, published whole on every change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Snapshot {
     /// Increases with every published change.
     #[serde(with = "crate::u64_string")]
+    #[cfg_attr(feature = "ts", ts(type = "string"))]
     pub revision: u64,
     pub state: LinkState,
     pub summary: String,
@@ -497,6 +522,7 @@ impl Default for Snapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct AudioState {
     pub target: AudioTarget,
     /// The fingerprint of a phone streaming its audio here; only the phone
@@ -507,6 +533,7 @@ pub struct AudioState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PhoneState {
     /// Empty for a paired phone that isn't connected; the backend reports
     /// those by name only.
@@ -535,6 +562,7 @@ pub struct PhoneState {
 /// What this backend can do, so a UI shows unavailable controls as such
 /// instead of guessing from the platform.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Capabilities {
     pub phones: bool,
     pub notifications: bool,
@@ -546,6 +574,7 @@ pub struct Capabilities {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Diagnostic {
     pub key: String,
     pub value: String,
@@ -553,6 +582,7 @@ pub struct Diagnostic {
 
 /// The persisted settings as a draft, plus what a UI needs to edit them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct SettingsView {
     pub draft: SettingsDraft,
     pub config_path: PathBuf,

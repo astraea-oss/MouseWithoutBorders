@@ -35,6 +35,7 @@ pub enum PhonePairingEvent {
 
 /// Linux notification sharing capabilities and current health.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct NotificationSetup {
     pub identity: String,
     pub computers: Vec<NotificationComputer>,
@@ -50,6 +51,7 @@ pub struct NotificationSetup {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct NotificationComputer {
     pub name: String,
     pub fingerprint: String,

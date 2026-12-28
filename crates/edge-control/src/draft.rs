@@ -1,6 +1,8 @@
 //! The editable settings draft and its validation, shared by every UI and
 //! by the backend, which re-validates whatever a UI asks it to save.
 
+use std::path::{Path, PathBuf};
+
 use anyhow::{Context, Result};
 use edge_common::{
     AppConfig, AudioLocalPlayback, AudioRoutePreference, GameCompatibilityMode, NotificationConfig,
@@ -9,12 +11,16 @@ use edge_common::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::NotificationSetup;
+use crate::{
+    NotificationSetup,
+    protocol::{ControlError, ErrorKind, SettingsView},
+};
 
 /// Audio buffer sizes a UI offers.
 pub const AUDIO_BUFFERS_MS: [u32; 5] = [40, 60, 80, 120, 160];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum ClipboardMode {
     Off,
@@ -24,6 +30,7 @@ pub enum ClipboardMode {
 
 /// Everything a settings page edits. Applying it writes these into a config.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct SettingsDraft {
     pub device_name: String,
     /// Optional for a Linux node: with an address it dials that computer, and
@@ -53,6 +60,7 @@ pub struct SettingsDraft {
 
 /// Why a draft can't be saved, tied to the field a UI should mark.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct FieldError {
     /// The draft field, or `"draft"` when it isn't one field's fault.
     pub field: String,
@@ -244,6 +252,83 @@ pub fn validate_notification_selection(
     Ok(())
 }
 
+/// Loads, validates, and compare-and-swaps the node's settings file for both
+/// online backends (`edge-receiver-linux`) and offline UI callers (`hyprkvm-ui`).
+#[derive(Debug, Clone)]
+pub struct SettingsStore {
+    path: PathBuf,
+    connector_only: bool,
+}
+
+impl SettingsStore {
+    pub fn new(path: impl Into<PathBuf>, connector_only: bool) -> Self {
+        Self {
+            path: path.into(),
+            connector_only,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    async fn load_config(&self) -> Result<AppConfig, ControlError> {
+        AppConfig::load(&self.path).await.map_err(|error| {
+            ControlError::new(
+                ErrorKind::Failed,
+                format!("couldn't read {}: {error}", self.path.display()),
+            )
+        })
+    }
+
+    pub async fn load(&self) -> Result<SettingsView, ControlError> {
+        let config = self.load_config().await?;
+        Ok(SettingsView {
+            draft: SettingsDraft::from_config(&config),
+            config_path: std::path::absolute(&self.path).unwrap_or_else(|_| self.path.clone()),
+            connector_only: self.connector_only,
+            local_address: edge_common::local_ip_toward(&config.peer.host)
+                .map(|ip| ip.to_string()),
+            audio_buffers_ms: AUDIO_BUFFERS_MS.to_vec(),
+        })
+    }
+
+    pub async fn validate(
+        &self,
+        draft: &SettingsDraft,
+        setup: Option<&NotificationSetup>,
+    ) -> Result<Vec<FieldError>, ControlError> {
+        let config = self.load_config().await?;
+        Ok(draft.validate(self.connector_only, &config.notifications, setup))
+    }
+
+    pub async fn save(
+        &self,
+        draft: &SettingsDraft,
+        base: &SettingsDraft,
+        setup: Option<&NotificationSetup>,
+    ) -> Result<AppConfig, ControlError> {
+        let config = self.load_config().await?;
+        if SettingsDraft::from_config(&config) != *base {
+            return Err(ControlError::new(
+                ErrorKind::Conflict,
+                "the settings changed since this page loaded; reload and try again",
+            ));
+        }
+        let errors = draft.validate(self.connector_only, &config.notifications, setup);
+        if !errors.is_empty() {
+            return Err(ControlError::invalid(errors));
+        }
+        let updated = draft
+            .apply(&config, self.connector_only)
+            .map_err(|error| ControlError::new(ErrorKind::Invalid, format!("{error:#}")))?;
+        updated.save(&self.path).await.map_err(|error| {
+            ControlError::new(ErrorKind::Failed, format!("couldn't save: {error}"))
+        })?;
+        Ok(updated)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +411,58 @@ mod tests {
                 .validate(false, &config.notifications, None)
                 .is_empty()
         );
+    }
+
+    fn temp_config_path(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "edge-control-settings-store-{tag}-{}-{nanos}.toml",
+            std::process::id()
+        ))
+    }
+
+    #[tokio::test]
+    async fn settings_store_loads_validates_saves_and_detects_conflicts() {
+        let path = temp_config_path("cas");
+        let initial = AppConfig::receiver_default();
+        initial.save(&path).await.unwrap();
+
+        let store = SettingsStore::new(&path, false);
+        let view = store.load().await.unwrap();
+        assert!(view.config_path.is_absolute());
+        assert!(!view.connector_only);
+        assert_eq!(view.audio_buffers_ms, AUDIO_BUFFERS_MS);
+
+        // Happy-path save updates the file on disk.
+        let mut next = view.draft.clone();
+        next.device_name = "Updated Desk".into();
+        assert!(store.validate(&next, None).await.unwrap().is_empty());
+        let saved = store.save(&next, &view.draft, None).await.unwrap();
+        assert_eq!(saved.device_name, "Updated Desk");
+        assert_eq!(store.load().await.unwrap().draft.device_name, "Updated Desk");
+
+        // Stale base returns Conflict.
+        let conflict = store.save(&next, &view.draft, None).await.unwrap_err();
+        assert_eq!(conflict.kind, ErrorKind::Conflict);
+
+        // Invalid draft returns Invalid with field errors.
+        let mut bad = next.clone();
+        bad.port = "99999".into();
+        let invalid = store.save(&bad, &next, None).await.unwrap_err();
+        assert_eq!(invalid.kind, ErrorKind::Invalid);
+        assert!(invalid.fields.iter().any(|f| f.field == "port"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn settings_store_missing_file_returns_failed() {
+        let path = temp_config_path("missing");
+        let store = SettingsStore::new(&path, true);
+        let err = store.load().await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Failed);
     }
 }

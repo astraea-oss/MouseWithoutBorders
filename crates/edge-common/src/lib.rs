@@ -59,6 +59,7 @@ pub enum Role {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "lowercase")]
 pub enum PeerPosition {
     Left,
@@ -182,6 +183,7 @@ impl MediaConfig {
 
 /// Explicit membership in a single-coordinator notification set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(default)]
 pub struct NotificationConfig {
     pub enabled: bool,
@@ -240,6 +242,8 @@ pub enum AudioLocalPlayback {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(rename = "AudioRoute"))]
 #[serde(rename_all = "kebab-case")]
 pub enum AudioRoutePreference {
     Disabled,
@@ -339,6 +343,8 @@ pub struct InputInjectConfig {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(rename = "GameCompatibility"))]
 #[serde(rename_all = "kebab-case")]
 pub enum GameCompatibilityMode {
     Compatible,

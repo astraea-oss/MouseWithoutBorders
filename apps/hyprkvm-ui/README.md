@@ -6,8 +6,9 @@ egui windows during the migration described in
 
 The backend stays the only owner of sessions, identity, pins and settings
 and keeps running when this window closes or crashes. The UI talks to it
-over the local control endpoint using `crates/edge-control`, and acts only
-through the explicit commands in `src-tauri/src/commands.rs`.
+over the local Control Endpoint using `crates/edge-control`, and acts only
+through the explicit commands and exhaustive `control_request` allowlist in
+`src-tauri/src/commands.rs`.
 
 ## Status
 
@@ -27,6 +28,15 @@ npm install            # copies packages/hypr-ui in (install-links), with its fo
 npm run check          # svelte-check, warnings are errors
 npx tauri dev          # Vite dev server + debug app
 npx tauri build --no-bundle
+```
+
+TypeScript bindings in `src/lib/types.gen.ts` are generated from Rust via
+feature-gated `ts-rs`. Verify or regenerate them after editing shared types in
+`edge-common`, `edge-control`, or `src-tauri`:
+
+```sh
+cargo test --manifest-path src-tauri/Cargo.toml --features ts
+UPDATE_TS=1 cargo test --manifest-path src-tauri/Cargo.toml --features ts typescript_bindings_match_rust_types
 ```
 
 After editing `packages/hypr-ui`, run `npm run ui:refresh` so the copied

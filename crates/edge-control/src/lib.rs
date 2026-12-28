@@ -16,7 +16,8 @@ pub mod u64_string;
 pub mod client;
 
 pub use draft::{
-    AUDIO_BUFFERS_MS, ClipboardMode, FieldError, SettingsDraft, validate_notification_selection,
+    AUDIO_BUFFERS_MS, ClipboardMode, FieldError, SettingsDraft, SettingsStore,
+    validate_notification_selection,
 };
 pub use status::{
     NodeStatus, NotificationComputer, NotificationSetup, PhoneEntry, PhonePairingEvent,

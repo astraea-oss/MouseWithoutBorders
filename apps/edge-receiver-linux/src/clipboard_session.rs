@@ -822,9 +822,10 @@ mod tests {
         let img2 = sample_image(0x22, 160);
         sender_clip.set(Some(ClipboardItem::Image(img2.clone())));
         notify.send_modify(|g| *g += 1);
-        // First next_action kicks off background read; second completes it.
-        sender.next_action(true, false).await;
-        let replaced = sender.next_action(true, false).await;
+        // Disable chunk pacing while pumping the change notification and
+        // background read so chunk_pace cannot race ahead of the replacement.
+        sender.next_action(false, false).await;
+        let replaced = sender.next_action(false, false).await;
         assert!(matches!(
             replaced.frames.as_slice(),
             [Frame::Clipboard(ClipboardEvent::ImageCancel {

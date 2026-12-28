@@ -13,13 +13,12 @@ use std::{
 
 use edge_common::AppConfig;
 use edge_control::{
-    SettingsDraft,
     framing::{FrameError, parse_preamble, read_frame_async, supports, write_frame_async},
     protocol::{
         ClientMessage, ControlError, DeviceGrants, DeviceKind, ErrorKind, Event, FileTransfer,
         Hello, Outcome, PROTOCOL_VERSION, PeerGrant, PhoneGrant, PhoneMediaAction,
-        PhonePairingOffer, PhonePairingUpdate, Reply, Request, ServerMessage, SettingsView,
-        Snapshot, TransferAction,
+        PhonePairingOffer, PhonePairingUpdate, Reply, Request, ServerMessage, Snapshot,
+        TransferAction,
     },
 };
 use tokio::{
@@ -429,45 +428,26 @@ impl Connection {
                 }
             }
             Request::Settings => {
-                let config = self.load_config().await?;
-                (
-                    Outcome::Ok(Reply::Settings(Box::new(SettingsView {
-                        draft: SettingsDraft::from_config(&config),
-                        config_path: absolute(&self.context.config_path),
-                        connector_only: false,
-                        local_address: edge_common::local_ip_toward(&config.peer.host)
-                            .map(|ip| ip.to_string()),
-                        audio_buffers_ms: edge_control::AUDIO_BUFFERS_MS.to_vec(),
-                    }))),
-                    After::Nothing,
-                )
+                let view = edge_control::SettingsStore::new(&self.context.config_path, false)
+                    .load()
+                    .await
+                    .map_err(Outcome::Error)?;
+                (Outcome::Ok(Reply::Settings(Box::new(view))), After::Nothing)
             }
             Request::ValidateSettings { draft } => {
-                let config = self.load_config().await?;
                 let setup = self.notification_setup().await;
-                let errors = draft.validate(false, &config.notifications, setup.as_ref());
+                let errors = edge_control::SettingsStore::new(&self.context.config_path, false)
+                    .validate(&draft, setup.as_ref())
+                    .await
+                    .map_err(Outcome::Error)?;
                 (Outcome::Ok(Reply::Validation { errors }), After::Nothing)
             }
             Request::SaveSettings { draft, base } => {
-                let config = self.load_config().await?;
-                if SettingsDraft::from_config(&config) != base {
-                    return Err(error(
-                        ErrorKind::Conflict,
-                        "the settings changed since this page loaded; reload and try again",
-                    ));
-                }
                 let setup = self.notification_setup().await;
-                let errors = draft.validate(false, &config.notifications, setup.as_ref());
-                if !errors.is_empty() {
-                    return Err(Outcome::Error(ControlError::invalid(errors)));
-                }
-                let updated = draft
-                    .apply(&config, false)
-                    .map_err(|e| error(ErrorKind::Invalid, format!("{e:#}")))?;
-                updated
-                    .save(&self.context.config_path)
+                edge_control::SettingsStore::new(&self.context.config_path, false)
+                    .save(&draft, &base, setup.as_ref())
                     .await
-                    .map_err(|e| error(ErrorKind::Failed, format!("couldn't save: {e}")))?;
+                    .map_err(Outcome::Error)?;
                 append_portable_log(
                     &self.context.log_path,
                     "settings saved from hyprKvm; restarting node",
@@ -1342,7 +1322,7 @@ mod tests {
         let before = std::fs::read_to_string(&context.config_path).unwrap();
         let (_, client, _events) = connect(context.clone()).await;
 
-        let base = SettingsDraft::from_config(&config);
+        let base = edge_control::SettingsDraft::from_config(&config);
         let mut draft = base.clone();
         draft.port = "0".into();
         let error = client
