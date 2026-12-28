@@ -547,11 +547,13 @@ impl IncomingClipboardTransfer {
     }
 
     pub fn expire_transfer_id(&mut self) -> Option<u64> {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.last_progress.elapsed() > IMAGE_TRANSFER_TIMEOUT)
-        {
+        self.expire_transfer_id_at(Instant::now())
+    }
+
+    pub fn expire_transfer_id_at(&mut self, now: Instant) -> Option<u64> {
+        if self.active.as_ref().is_some_and(|active| {
+            now.saturating_duration_since(active.last_progress) > IMAGE_TRANSFER_TIMEOUT
+        }) {
             return self.active.take().map(|active| active.transfer_id);
         }
         None

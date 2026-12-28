@@ -32,7 +32,7 @@ use edge_crypto::{
     PinStore, PinnedPhone,
 };
 use edge_protocol::{
-    AudioDirection, CLIPBOARD_IMAGE_EXTENSION, ClipboardCancelReason, ClipboardEvent,
+    AudioDirection, CLIPBOARD_IMAGE_EXTENSION,
     FILE_DUPLICATES_EXTENSION, FILE_TRANSFER_EXTENSION, FileDecisionOutcome, FileRejection, Frame,
     HYPR_PHONE_EXTENSION, Heartbeat, Hello, MEDIA_REMOTE_EXTENSION, MEDIA_REMOTE_REVERSE_EXTENSION,
     MediaCommandKind, MediaSubscription, NOTIFICATIONS_EXTENSION, PHONE_AUDIO_INVITE_EXTENSION,
@@ -53,8 +53,9 @@ use tokio::{
 };
 
 use crate::{
-    AbortOnDropTask, ClipboardWatchEvent, ReceiverClipboardState, append_portable_log,
+    AbortOnDropTask, append_portable_log,
     clipboard_hub::ClipboardChanges,
+    clipboard_session::{ClipboardOutcome, ClipboardPolicy, ClipboardSession},
     files_hub::{FilesHub, TransferView},
     media_hub::MediaHub,
     notifications::{FreedesktopNotifications, NotificationMirror},
@@ -64,7 +65,7 @@ use crate::{
     phone_pairing::{PAIRING_WINDOW, PairingRefusal, PairingWindow, lan_addresses, pairing_uri},
     phone_players::{self, PhonePlayers, Publishing},
     receiver_hub::ReceiverHub,
-    recv_clipboard_change, reject_pairing,
+    reject_pairing,
 };
 
 /// Unacknowledged data may wait this long before the kernel drops a phone's
@@ -327,10 +328,10 @@ impl LocalHello {
             PHONE_WINDOW_TYPING_EXTENSION.to_string(),
             PHONE_GRANTS_EXTENSION.to_string(),
         ];
-        if crate::phone_remote_video::available() {
+        if crate::remote_view::video_available() {
             extensions.push(PHONE_WINDOW_VIDEO_EXTENSION.to_string());
             extensions.push(PHONE_WINDOW_VIDEO_MODES_EXTENSION.to_string());
-            if crate::phone_remote_udp::enabled() {
+            if crate::remote_view::udp_enabled() {
                 extensions.push(PHONE_WINDOW_VIDEO_UDP_EXTENSION.to_string());
             }
         }
@@ -591,34 +592,12 @@ impl ClipboardSource {
     }
 }
 
-/// A phone session's clipboard sync, when the phone is allowed it.
-struct PhoneClipboard {
-    config: Arc<AppConfig>,
-    state: ReceiverClipboardState,
-    changes: Option<ClipboardChanges>,
-}
-
-impl PhoneClipboard {
-    async fn start(source: ClipboardSource, images: bool) -> Result<Self> {
-        // Phones don't take chunked text, and their hello doesn't offer it.
-        let peer = ClipboardPeerFeatures {
-            images,
-            text_chunks: false,
-        };
-        let state = ReceiverClipboardState::new(&source.config, peer)
-            .await?
-            .for_phone(source.changes.phone_origin());
-        Ok(Self {
-            config: source.config,
-            state,
-            changes: Some(source.changes),
-        })
-    }
-}
-
-async fn clipboard_changed(clipboard: &mut Option<PhoneClipboard>) -> ClipboardWatchEvent {
+async fn next_clipboard_action(
+    clipboard: &mut Option<ClipboardSession>,
+    can_send_chunk: bool,
+) -> ClipboardOutcome {
     match clipboard {
-        Some(clipboard) => recv_clipboard_change(&mut clipboard.changes).await,
+        Some(sync) => sync.next_action(can_send_chunk, false).await,
         None => std::future::pending().await,
     }
 }
@@ -844,12 +823,12 @@ impl PhoneSessions {
             accepts_remote_video: advertises(PHONE_WINDOW_VIEW_EXTENSION)
                 && advertises(PHONE_WINDOW_VIEW_CHUNKS_EXTENSION)
                 && advertises(PHONE_WINDOW_VIDEO_EXTENSION)
-                && crate::phone_remote_video::available(),
+                && crate::remote_view::video_available(),
             accepts_video_modes: advertises(PHONE_WINDOW_VIDEO_MODES_EXTENSION)
-                && crate::phone_remote_video::available(),
+                && crate::remote_view::video_available(),
             accepts_video_udp: advertises(PHONE_WINDOW_VIDEO_UDP_EXTENSION)
-                && crate::phone_remote_video::available()
-                && crate::phone_remote_udp::enabled(),
+                && crate::remote_view::video_available()
+                && crate::remote_view::udp_enabled(),
             accepts_grants: advertises(PHONE_GRANTS_EXTENSION),
             grant_generation: self.grant_generation,
             media: self
@@ -1651,18 +1630,15 @@ async fn run_phone_session(
     let focus_allowed = phone.allowed_features.contains(&PhoneFeature::WindowFocus);
     let mut focus = None;
     let mut focus_sequence = 0_u64;
-    let mut remote: Option<crate::phone_remote_view::RemoteView> = None;
+    let mut remote: Option<crate::remote_view::RemoteView> = None;
     let mut remote_id = 0_u64;
     let mut remote_size: Option<(u16, u16)> = None;
     let remote_clipboard = context
         .clipboard
         .as_ref()
         .filter(|_| phone.allowed_features.contains(&PhoneFeature::Clipboard))
-        .map(|s| s.config.clipboard.clone());
+        .map(|s| (s.config.clipboard.clone(), s.changes.phone_origin()));
     let clipboard_allowed = phone.allowed_features.contains(&PhoneFeature::Clipboard);
-    let mut image_pace = time::interval(Duration::from_millis(2));
-    image_pace.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    let mut image_expiry = time::interval(Duration::from_secs(1));
     let audio_allowed = phone.allowed_features.contains(&PhoneFeature::Audio);
     let (audio_stopped_tx, mut audio_stopped) = mpsc::unbounded_channel::<(u64, String)>();
     let mut audio: Option<PhoneAudio> = None;
@@ -1693,7 +1669,14 @@ async fn run_phone_session(
         .map(|hub| hub.phone_source(&context.fingerprint, &context.name));
     let mut clipboard = match context.clipboard {
         Some(source) if clipboard_allowed => {
-            match PhoneClipboard::start(source, context.clipboard_images).await {
+            let peer = ClipboardPeerFeatures {
+                images: context.clipboard_images,
+                text_chunks: false,
+            };
+            let policy = ClipboardPolicy::for_phone(&source.config, source.changes.phone_origin());
+            match ClipboardSession::start_wayland(&source.config, Some(source.changes), peer, policy)
+                .await
+            {
                 Ok(clipboard) => Some(clipboard),
                 Err(error) => {
                     tracing::warn!(%error, phone = %context.name, "phone clipboard sync unavailable");
@@ -1887,14 +1870,25 @@ async fn run_phone_session(
                 PhoneCommand::SendClipboard(reply) => {
                     let result = match clipboard.as_mut() {
                         None => Err("Clipboard sharing is off, or this phone isn't allowed the clipboard".to_string()),
-                        // Forced: the phone gets the clipboard even if it was
-                        // offered before, since it may have copied since.
-                        Some(sync) => match sync.state.send_local_offer(&sync.config, &mut writer).await {
-                            Ok(true) => {
-                                tracing::info!(phone = %context.name, "sent clipboard to phone on request");
-                                Ok(format!("Sent the clipboard to {}", context.name))
+                        Some(sync) => match sync.push_now().await {
+                            Ok((sent, frames)) => {
+                                let mut send_err = None;
+                                for frame in frames {
+                                    if let Err(error) = send(&mut writer, &frame).await {
+                                        sync.clear_outgoing();
+                                        send_err = Some(error);
+                                        break;
+                                    }
+                                }
+                                match send_err {
+                                    Some(error) => Err(format!("Couldn't send the clipboard: {error:#}")),
+                                    None if sent => {
+                                        tracing::info!(phone = %context.name, "sent clipboard to phone on request");
+                                        Ok(format!("Sent the clipboard to {}", context.name))
+                                    }
+                                    None => Ok("Nothing to send: the clipboard is empty, too large, or came from this phone".to_string()),
+                                }
                             }
-                            Ok(false) => Ok("Nothing to send: the clipboard is empty, too large, or came from this phone".to_string()),
                             Err(error) => Err(format!("Couldn't send the clipboard: {error:#}")),
                         },
                     };
@@ -1921,7 +1915,7 @@ async fn run_phone_session(
                 }
             },
             // Frames take video's bulk turns; the source waits for its slot.
-            Some(event) = crate::phone_remote_view::changed(&mut remote), if writer.bulk_free(BulkClass::Video) => {
+            Some(event) = crate::remote_view::changed(&mut remote), if writer.bulk_free(BulkClass::Video) => {
                 let stopped = matches!(&event, PhoneEvent::RemoteViewStatus { active: false, .. });
                 let bulk = matches!(
                     &event,
@@ -1992,40 +1986,21 @@ async fn run_phone_session(
             }
             // A frame went out: a bulk slot may be free again.
             _ = written.changed() => {}
-            // Image chunks go out between other frames.
-            _ = image_pace.tick(), if clipboard.as_ref().is_some_and(|sync| sync.state.outgoing.is_some())
-                && writer.bulk_free(BulkClass::Clipboard) => {
-                let Some(sync) = clipboard.as_mut() else { continue };
-                if let Err(error) = sync.state.send_next_image_frame(&mut writer).await {
-                    tracing::warn!(%error, phone = %context.name, "couldn't send clipboard image to phone");
-                    sync.state.outgoing = None;
+            outcome = next_clipboard_action(&mut clipboard, writer.bulk_free(BulkClass::Clipboard)) => {
+                if let Some(warning) = outcome.warning {
+                    tracing::warn!(%warning, phone = %context.name, "couldn't send clipboard to phone");
                 }
-            }
-            _ = image_expiry.tick(), if clipboard.is_some() => {
-                let Some(sync) = clipboard.as_mut() else { continue };
-                if let Some(transfer_id) = sync.state.incoming.expire_transfer_id() {
-                    send(&mut writer, &Frame::Clipboard(ClipboardEvent::ImageCancel {
-                        transfer_id,
-                        reason: ClipboardCancelReason::TimedOut,
-                    }))
-                    .await?;
-                }
-            }
-            event = clipboard_changed(&mut clipboard) => {
-                let Some(sync) = clipboard.as_mut() else { continue };
-                match event {
-                    // Unless every copy is to go to phones, this machine's
-                    // clipboard reaches the phone only when sent on purpose.
-                    ClipboardWatchEvent::Changed if !sync.config.phone.send_clipboard_to_phones => {}
-                    ClipboardWatchEvent::Changed => {
-                        match sync.state.send_changed_offer(&sync.config, &mut writer).await {
-                            Ok(true) => tracing::info!(phone = %context.name, "sent clipboard to phone"),
-                            Ok(false) => {}
-                            // Too large for one frame, for example; the session carries on.
-                            Err(error) => tracing::warn!(%error, phone = %context.name, "couldn't send clipboard to phone"),
+                for frame in outcome.frames {
+                    if let Err(error) = send(&mut writer, &frame).await {
+                        tracing::warn!(%error, phone = %context.name, "couldn't send clipboard frame to phone");
+                        if let Some(sync) = clipboard.as_mut() {
+                            sync.clear_outgoing();
                         }
+                        break;
                     }
-                    ClipboardWatchEvent::Closed => sync.changes = None,
+                }
+                if outcome.activity {
+                    tracing::info!(phone = %context.name, "sent clipboard to phone");
                 }
             }
             frame = frames.recv() => {
@@ -2093,10 +2068,19 @@ async fn run_phone_session(
                             tracing::debug!(phone = %context.name, "ignored clipboard from a phone without clipboard access");
                             continue;
                         };
-                        match sync.state.handle_event(&sync.config, &mut writer, event).await {
-                            Ok(true) => tracing::info!(phone = %context.name, "updated clipboard from phone"),
-                            Ok(false) => {}
-                            Err(error) => tracing::warn!(%error, phone = %context.name, "couldn't apply clipboard from phone"),
+                        let outcome = sync.handle_incoming(event, false).await;
+                        if let Some(warning) = outcome.warning {
+                            tracing::warn!(%warning, phone = %context.name, "couldn't apply clipboard from phone");
+                        }
+                        for frame in outcome.frames {
+                            if let Err(error) = send(&mut writer, &frame).await {
+                                tracing::warn!(%error, phone = %context.name, "couldn't send clipboard reply to phone");
+                                sync.clear_outgoing();
+                                break;
+                            }
+                        }
+                        if outcome.activity {
+                            tracing::info!(phone = %context.name, "updated clipboard from phone");
                         }
                     }
                     // Already pinned: the phone missed our earlier reply.
@@ -2151,7 +2135,7 @@ async fn run_phone_session(
                         }
                         let active = enabled && error.is_none();
                         send(&mut writer, &Frame::Phone(PhoneEvent::RemoteViewStatus { view_id, active, control: active && control, error })).await?;
-                        if active { remote = Some(crate::phone_remote_view::RemoteView::start(view_id, control, remote_clipboard.clone(), owner, context.hub.as_ref().map(ReceiverHub::subscribe), context.accepts_remote_chunks, remote_size, context.accepts_remote_video)); }
+                        if active { remote = Some(crate::remote_view::RemoteView::start(view_id, control, remote_clipboard.clone(), owner, context.hub.as_ref().map(ReceiverHub::subscribe), context.accepts_remote_chunks, remote_size, context.accepts_remote_video)); }
                     }
                     PhoneFrame::RemoteSize(width, height) => {
                         anyhow::ensure!(context.accepts_remote_chunks, "remote view chunks were not negotiated");
