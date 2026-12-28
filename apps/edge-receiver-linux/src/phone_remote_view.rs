@@ -93,7 +93,7 @@ impl RemoteView {
         control: bool,
         clipboard: Option<ClipboardConfig>,
         owner: Option<OwnedMutexGuard<()>>,
-        control_state: Option<tokio::sync::watch::Receiver<crate::tray::TrayStatus>>,
+        control_state: Option<tokio::sync::watch::Receiver<edge_control::protocol::Snapshot>>,
         chunked: bool,
         size: Option<(u16, u16)>,
         video: bool,
@@ -201,7 +201,7 @@ struct Worker {
     control: bool,
     clipboard: Option<ClipboardConfig>,
     _owner: Option<OwnedMutexGuard<()>>,
-    control_state: Option<tokio::sync::watch::Receiver<crate::tray::TrayStatus>>,
+    control_state: Option<tokio::sync::watch::Receiver<edge_control::protocol::Snapshot>>,
     limits: CaptureLimits,
     /// The phone reassembles `RemoteViewFrameChunk`s.
     chunked: bool,
@@ -294,7 +294,7 @@ async fn run<F, Fut>(
                 }
                 Some(CommandMessage::Input(id, action)) => {
                     let result = match history.iter().find(|f| f.id == id) {
-                        Some(frame) if control && control_state.as_ref().is_some_and(|s| !s.borrow().remote_input_busy) => apply_input(frame, action, clipboard.as_ref(), &mut pointer, &mut held).await,
+                        Some(frame) if control && control_state.as_ref().is_some_and(|s| !s.borrow().remote_input_active) => apply_input(frame, action, clipboard.as_ref(), &mut pointer, &mut held).await,
                         _ => Err(anyhow::anyhow!("That image is no longer current")),
                     };
                     if events.send(PhoneEvent::RemoteViewInputResult { view_id, error: result.err().map(|e| e.to_string()) }).await.is_err() { break; }
@@ -469,7 +469,7 @@ async fn run_video<F, Fut, U, O, OFut>(
                 }
                 Some(CommandMessage::Input(id, action)) => {
                     let result = match history.iter().find(|f| f.id == id) {
-                        Some(frame) if control && control_state.as_ref().is_some_and(|s| !s.borrow().remote_input_busy) => apply_input(frame, action, clipboard.as_ref(), &mut pointer, &mut held).await,
+                        Some(frame) if control && control_state.as_ref().is_some_and(|s| !s.borrow().remote_input_active) => apply_input(frame, action, clipboard.as_ref(), &mut pointer, &mut held).await,
                         _ => Err(anyhow::anyhow!("That image is no longer current")),
                     };
                     if events.send(PhoneEvent::RemoteViewInputResult { view_id, error: result.err().map(|e| e.to_string()) }).await.is_err() { break; }
@@ -1617,7 +1617,7 @@ mod tests {
         let (source, mut scripted) = mpsc::channel(8);
         let (control_tx, control_rx) = tokio::sync::oneshot::channel();
         let control_state =
-            control.then(|| tokio::sync::watch::channel(crate::tray::TrayStatus::default()).1);
+            control.then(|| tokio::sync::watch::channel(edge_control::protocol::Snapshot::default()).1);
         let task = tokio::spawn(run_video(
             Worker {
                 view_id: 8,

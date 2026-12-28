@@ -90,11 +90,7 @@ impl Client {
         {
             let path = crate::endpoint::socket_path()
                 .ok_or_else(|| ConnectError::Absent("XDG_RUNTIME_DIR isn't set".into()))?;
-            let stream = tokio::net::UnixStream::connect(&path)
-                .await
-                .map_err(|error| ConnectError::Absent(format!("{}: {error}", path.display())))?;
-            let (reader, writer) = stream.into_split();
-            Self::handshake(reader, writer).await
+            Self::connect_path(&path).await
         }
         #[cfg(windows)]
         {
@@ -105,6 +101,16 @@ impl Client {
             let (reader, writer) = tokio::io::split(pipe);
             Self::handshake(reader, writer).await
         }
+    }
+
+    /// Connects to a specific Unix socket path (used by tests and custom endpoints).
+    #[cfg(unix)]
+    pub async fn connect_path(path: &std::path::Path) -> Result<(Hello, Client, Events), ConnectError> {
+        let stream = tokio::net::UnixStream::connect(path)
+            .await
+            .map_err(|error| ConnectError::Absent(format!("{}: {error}", path.display())))?;
+        let (reader, writer) = stream.into_split();
+        Self::handshake(reader, writer).await
     }
 
     /// Speaks the protocol over any byte stream (tests use an in-memory one).

@@ -1,28 +1,25 @@
 //! The framed control protocol (`edge_control::protocol`) on the receiver's
-//! control socket, for the hyprKvm desktop UI.
-//!
-//! The text commands in `control` keep working on the same socket: a framed
-//! client starts with a NUL byte, which no text command does.
+//! Control Endpoint, shared by hyprKvm, the CLI subcommands, and the legacy
+//! settings windows.
 //!
 //! The receiver stays the only owner of sessions, pins and the config file.
-//! Every request maps onto something the tray menu, the phone sessions or the
-//! settings window could already do; nothing here edits pins directly.
+//! Every request maps onto `ReceiverHub`, `PhoneSessions`, `FilesHub`, or
+//! `systemd`; nothing here edits pins directly.
 
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
 use edge_common::AppConfig;
 use edge_control::{
     SettingsDraft,
-    framing::{FrameError, read_frame_async, supports, write_frame_async},
+    framing::{FrameError, parse_preamble, read_frame_async, supports, write_frame_async},
     protocol::{
-        Capabilities, ClientMessage, ControlError, Controller, ErrorKind, Event, FileTransfer,
-        Hello, LinkState, Outcome, PROTOCOL_VERSION, PhonePairingOffer, PhonePairingUpdate,
-        PhoneGrant, PhoneMediaAction, PhoneState, Reply, Request, ServerMessage, SettingsView, Snapshot,
-        TransferAction,
+        ClientMessage, ControlError, DeviceGrants, DeviceKind, ErrorKind, Event, FileTransfer,
+        Hello, Outcome, PROTOCOL_VERSION, PeerGrant, PhoneGrant, PhoneMediaAction,
+        PhonePairingOffer, PhonePairingUpdate, Reply, Request, ServerMessage, SettingsView,
+        Snapshot, TransferAction,
     },
 };
 use tokio::{
@@ -33,11 +30,11 @@ use tokio::{
 
 use crate::{
     append_portable_log,
-    files_hub::TransferView,
+    files_hub::{FilesHub, TransferView},
     notification_setup::NotificationControl,
-    phone::{PairingOffer, PhoneRequest},
+    phone::{GrantOutcome, PairingOffer, PhoneRequest},
     phone_files::FilesAction,
-    tray::{ControllerChoice, ReceiverTrayHandle, TrayCommand, TrayStatus},
+    receiver_hub::{CommandError, ReceiverCommand, ReceiverHub},
 };
 
 /// Requests a client may queue before the server stops reading from it.
@@ -48,30 +45,27 @@ const PHONE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Revoking waits for the phone to stop the feature, and then for its
 /// session to end if it doesn't (5 s each).
 const PHONE_GRANT_TIMEOUT: Duration = Duration::from_secs(12);
-/// How often a subscribed client's transfer list is checked for changes.
-const TRANSFERS_POLL: Duration = Duration::from_millis(400);
-
-static REVISION: AtomicU64 = AtomicU64::new(1);
 
 /// What the server needs from the running receiver.
 #[derive(Clone)]
 pub(crate) struct ControlContext {
     pub requests: mpsc::UnboundedSender<PhoneRequest>,
-    pub tray: Option<ReceiverTrayHandle>,
+    pub hub: ReceiverHub,
+    pub files: Option<FilesHub>,
     pub notifications: Option<NotificationControl>,
     pub config_path: PathBuf,
     pub log_path: PathBuf,
 }
 
-/// Serves one framed client. `reader` has already consumed the NUL byte.
+/// Serves one framed control client from the start of its stream.
 pub(crate) async fn serve(
     mut reader: impl AsyncRead + Send + Unpin + 'static,
     mut writer: impl AsyncWrite + Unpin,
     context: ControlContext,
 ) -> Result<(), FrameError> {
-    let mut rest = [0; 7];
-    reader.read_exact(&mut rest).await?;
-    let version = edge_control::framing::parse_preamble_rest(rest)?;
+    let mut preamble = [0; 8];
+    reader.read_exact(&mut preamble).await?;
+    let version = parse_preamble(preamble)?;
     if !supports(version) {
         write_frame_async(
             &mut writer,
@@ -104,12 +98,10 @@ pub(crate) async fn serve(
     let mut connection = Connection {
         context,
         status: None,
+        transfers_watch: None,
         pairing: None,
-        transfers: None,
         download_dir: None,
     };
-    let mut transfers_poll = time::interval(TRANSFERS_POLL);
-    transfers_poll.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let result = loop {
         tokio::select! {
             message = incoming.recv() => {
@@ -131,12 +123,6 @@ pub(crate) async fn serve(
                 write_frame_async(&mut writer, &ServerMessage::Response { id: message.id, outcome }).await?;
                 match after {
                     After::Nothing => {}
-                    After::PushSnapshot => {
-                        if connection.status.is_some() {
-                            let event = Event::Snapshot(Box::new(connection.snapshot().await));
-                            write_frame_async(&mut writer, &ServerMessage::Event { event }).await?;
-                        }
-                    }
                     After::Restart => {
                         let event = Event::Stopping { restarting: true };
                         write_frame_async(&mut writer, &ServerMessage::Event { event }).await.ok();
@@ -144,23 +130,38 @@ pub(crate) async fn serve(
                     }
                 }
             }
-            changed = changed(&mut connection.status) => {
+            changed = watch_changed(&mut connection.status) => {
                 if changed.is_err() {
-                    // The tray is gone: the receiver is shutting down.
+                    // The hub closed its watch channel: the receiver is shutting down.
                     let event = Event::Stopping { restarting: false };
                     write_frame_async(&mut writer, &ServerMessage::Event { event }).await.ok();
                     break Ok(());
                 }
-                let event = Event::Snapshot(Box::new(connection.snapshot().await));
+                let snapshot = connection
+                    .status
+                    .as_mut()
+                    .map(|rx| rx.borrow_and_update().clone())
+                    .unwrap_or_else(|| connection.context.hub.snapshot());
+                let event = Event::Snapshot(Box::new(snapshot));
                 write_frame_async(&mut writer, &ServerMessage::Event { event }).await?;
             }
-            _ = transfers_poll.tick(), if connection.status.is_some() => {
-                let transfers = connection.transfers().await;
-                if connection.transfers.as_ref() != Some(&transfers) {
-                    connection.transfers = Some(transfers.clone());
-                    let event = Event::Transfers { transfers };
-                    write_frame_async(&mut writer, &ServerMessage::Event { event }).await?;
+            changed = watch_changed(&mut connection.transfers_watch) => {
+                if changed.is_err() {
+                    connection.transfers_watch = None;
+                    continue;
                 }
+                let list = connection
+                    .transfers_watch
+                    .as_mut()
+                    .map(|rx| rx.borrow_and_update().clone())
+                    .unwrap_or_default();
+                let folder = connection.download_dir().await;
+                let transfers = list
+                    .into_iter()
+                    .map(|view| file_transfer(view, folder.as_deref()))
+                    .collect();
+                let event = Event::Transfers { transfers };
+                write_frame_async(&mut writer, &ServerMessage::Event { event }).await?;
             }
             outcome = paired(&mut connection.pairing) => {
                 connection.pairing = None;
@@ -173,10 +174,6 @@ pub(crate) async fn serve(
                 };
                 let event = Event::PhonePairing(update);
                 write_frame_async(&mut writer, &ServerMessage::Event { event }).await?;
-                if connection.status.is_some() {
-                    let event = Event::Snapshot(Box::new(connection.snapshot().await));
-                    write_frame_async(&mut writer, &ServerMessage::Event { event }).await?;
-                }
             }
         }
     };
@@ -203,12 +200,12 @@ fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Waits for the tray status to change, or forever when not subscribed.
-async fn changed(
-    status: &mut Option<watch::Receiver<TrayStatus>>,
+/// Waits for a watch receiver to change, or forever when not subscribed.
+async fn watch_changed<T>(
+    rx: &mut Option<watch::Receiver<T>>,
 ) -> Result<(), watch::error::RecvError> {
-    match status {
-        Some(status) => status.changed().await,
+    match rx {
+        Some(rx) => rx.changed().await,
         None => std::future::pending().await,
     }
 }
@@ -231,16 +228,14 @@ async fn paired(pairing: &mut Option<PendingPairing>) -> Option<String> {
 
 enum After {
     Nothing,
-    PushSnapshot,
     Restart,
 }
 
 struct Connection {
     context: ControlContext,
-    status: Option<watch::Receiver<TrayStatus>>,
+    status: Option<watch::Receiver<Snapshot>>,
+    transfers_watch: Option<watch::Receiver<Vec<TransferView>>>,
     pairing: Option<PendingPairing>,
-    /// The transfer list last pushed to a subscribed client.
-    transfers: Option<Vec<FileTransfer>>,
     /// Where files from phones are saved, read once per connection.
     download_dir: Option<PathBuf>,
 }
@@ -268,10 +263,61 @@ fn error(kind: ErrorKind, message: impl Into<String>) -> Outcome {
     Outcome::Error(ControlError::new(kind, message))
 }
 
+fn command_error(err: CommandError) -> Outcome {
+    let kind = match err {
+        CommandError::Unavailable(_) => ErrorKind::Unavailable,
+        CommandError::Busy(_) => ErrorKind::Busy,
+    };
+    error(kind, err.message())
+}
+
 fn grant_name(grant: PhoneGrant) -> &'static str {
     match grant {
         PhoneGrant::Media => edge_crypto::GRANT_MEDIA,
         PhoneGrant::Files => edge_crypto::GRANT_FILES,
+    }
+}
+
+fn peer_grant_name(grant: PeerGrant) -> &'static str {
+    match grant {
+        PeerGrant::Files => edge_crypto::GRANT_FILES,
+    }
+}
+
+fn grant_outcome(
+    result: Result<Result<GrantOutcome, oneshot::error::RecvError>, time::error::Elapsed>,
+    device_label: &str,
+) -> Result<(Outcome, After), Outcome> {
+    match result {
+        Ok(Ok(GrantOutcome::Ok { warning })) => {
+            if let Some(warning) = warning {
+                tracing::warn!(%warning, "{device_label} grant changed");
+                Ok((Outcome::Ok(Reply::Message { text: warning }), After::Nothing))
+            } else {
+                Ok(done())
+            }
+        }
+        Ok(Ok(GrantOutcome::RevokedNotSaved(why))) => Err(error(
+            ErrorKind::Failed,
+            format!("Off for now, but the saved setting couldn't be updated: {why}"),
+        )),
+        Ok(Ok(GrantOutcome::NotFound)) => Err(error(
+            ErrorKind::NotFound,
+            format!("That {device_label} is no longer paired"),
+        )),
+        Ok(Ok(GrantOutcome::PinChanged)) => Err(error(
+            ErrorKind::Conflict,
+            format!("That {device_label} was paired again with another key; try again"),
+        )),
+        Ok(Ok(GrantOutcome::Error(text))) => Err(error(ErrorKind::Failed, text)),
+        Ok(Err(_)) => Err(error(
+            ErrorKind::Unavailable,
+            "phone sessions aren't running",
+        )),
+        Err(_) => Err(error(
+            ErrorKind::Failed,
+            "the change didn't finish in time",
+        )),
     }
 }
 
@@ -280,23 +326,11 @@ fn done() -> (Outcome, After) {
 }
 
 impl Connection {
-    // The error is the reply itself, built once per request on a local
-    // socket; boxing it would only add noise to every `?`.
-    #[allow(clippy::result_large_err)]
-    fn tray(&self) -> Result<&ReceiverTrayHandle, Outcome> {
-        self.context.tray.as_ref().ok_or_else(|| {
-            error(
-                ErrorKind::Unsupported,
-                "this needs the tray; restart the receiver without --no-tray",
-            )
-        })
-    }
-
-    fn current(&self) -> Option<TrayStatus> {
+    fn send_phone_request(&self, request: PhoneRequest) -> Result<(), Outcome> {
         self.context
-            .tray
-            .as_ref()
-            .map(|tray| tray.status().borrow().clone())
+            .requests
+            .send(request)
+            .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))
     }
 
     async fn handle(&mut self, request: Request) -> (Outcome, After) {
@@ -309,73 +343,55 @@ impl Connection {
     async fn try_handle(&mut self, request: Request) -> Result<(Outcome, After), Outcome> {
         Ok(match request {
             Request::Subscribe => {
-                if let Some(tray) = &self.context.tray {
-                    let mut status = tray.status();
-                    status.mark_unchanged();
-                    self.status = Some(status);
+                let mut status = self.context.hub.subscribe();
+                let snapshot = status.borrow_and_update().clone();
+                self.status = Some(status);
+                if let Some(files) = &self.context.files {
+                    let mut rx = files.subscribe();
+                    rx.mark_unchanged();
+                    self.transfers_watch = Some(rx);
                 }
-                (snapshot_reply(self.snapshot().await), After::Nothing)
+                (snapshot_reply(snapshot), After::Nothing)
             }
-            Request::Snapshot => (snapshot_reply(self.snapshot().await), After::Nothing),
+            Request::Snapshot => (snapshot_reply(self.context.hub.snapshot()), After::Nothing),
             Request::SetInputForwarding { enabled } => {
-                let tray = self.tray()?;
-                let snapshot = &tray.status().borrow().snapshot.clone();
-                if snapshot.state != LinkState::Connected {
-                    return Err(error(ErrorKind::Unavailable, "no computer is connected"));
-                }
-                // The session loop only knows how to toggle.
-                if snapshot.input_forwarding != enabled {
-                    tray.command(TrayCommand::ToggleInputForwarding);
-                }
+                self.context
+                    .hub
+                    .set_input_forwarding(enabled)
+                    .map_err(command_error)?;
                 done()
             }
             Request::SetController { controller } => {
-                let tray = self.tray()?;
-                let snapshot = tray.status().borrow().snapshot.clone();
-                if !snapshot.can_switch_controller {
-                    return Err(error(
-                        ErrorKind::Unavailable,
-                        "control can't be handed over right now",
-                    ));
-                }
-                if snapshot.switching_controller {
-                    return Err(error(ErrorKind::Busy, "control is already changing hands"));
-                }
-                tray.command(TrayCommand::SetController(match controller {
-                    Controller::Local => ControllerChoice::Local,
-                    Controller::Peer => ControllerChoice::Peer,
-                }));
+                self.context
+                    .hub
+                    .set_controller(controller)
+                    .map_err(command_error)?;
                 done()
             }
             Request::SetAudio { target } => {
-                self.tray()?.choose_audio(target).await;
+                self.context.hub.choose_audio(target);
                 done()
             }
             Request::Disconnect => {
-                self.tray()?.command(TrayCommand::Disconnect);
+                self.context.hub.command(ReceiverCommand::Disconnect);
                 done()
             }
             Request::Reconnect => {
-                self.tray()?.command(TrayCommand::Reconnect);
+                self.context.hub.command(ReceiverCommand::Reconnect);
                 done()
             }
             Request::ArmComputerPairing => {
-                self.tray()?.command(TrayCommand::ArmPairing);
+                self.context.hub.command(ReceiverCommand::ArmPairing);
                 done()
             }
             Request::StartPhonePairing => {
-                // Replacing our own earlier window is fine; the phone side
-                // keeps only the newest token anyway.
                 self.close_pairing();
                 let (reply, offer) = oneshot::channel();
                 let (paired_tx, paired) = oneshot::channel();
-                self.context
-                    .requests
-                    .send(PhoneRequest::OpenPairing {
-                        reply,
-                        paired: paired_tx,
-                    })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::OpenPairing {
+                    reply,
+                    paired: paired_tx,
+                })?;
                 let PairingOffer { uri, expires_in } = offer
                     .await
                     .map_err(|_| error(ErrorKind::Failed, "phone pairing didn't open"))?;
@@ -397,15 +413,12 @@ impl Connection {
             }
             Request::UnpairPhone { name } => {
                 let (reply, result) = oneshot::channel();
-                self.context
-                    .requests
-                    .send(PhoneRequest::Unpair {
-                        name: name.clone(),
-                        reply,
-                    })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::Unpair {
+                    name: name.clone(),
+                    reply,
+                })?;
                 match result.await {
-                    Ok(Ok(true)) => (Outcome::Ok(Reply::Done), After::PushSnapshot),
+                    Ok(Ok(true)) => done(),
                     Ok(Ok(false)) => {
                         return Err(error(ErrorKind::NotFound, format!("{name} isn't paired")));
                     }
@@ -465,14 +478,14 @@ impl Connection {
                 )
             }
             Request::Autostart => {
-                let enabled = tokio::task::spawn_blocking(crate::control_link::autostart)
+                let enabled = tokio::task::spawn_blocking(crate::systemd::autostart)
                     .await
                     .ok()
                     .flatten();
                 (Outcome::Ok(Reply::Autostart { enabled }), After::Nothing)
             }
             Request::SetAutostart { enabled } => {
-                tokio::task::spawn_blocking(move || crate::control_link::set_autostart(enabled))
+                tokio::task::spawn_blocking(move || crate::systemd::set_autostart(enabled))
                     .await
                     .map_err(|e| error(ErrorKind::Failed, e.to_string()))?
                     .map_err(|e| error(ErrorKind::Failed, format!("{e:#}")))?;
@@ -501,10 +514,7 @@ impl Connection {
             }
             Request::SendClipboardToPhone { fingerprint } => {
                 let (reply, result) = oneshot::channel();
-                self.context
-                    .requests
-                    .send(PhoneRequest::SendClipboard { fingerprint, reply })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::SendClipboard { fingerprint, reply })?;
                 match time::timeout(PHONE_SEND_TIMEOUT, result).await {
                     Ok(Ok(Ok(text))) => (Outcome::Ok(Reply::Message { text }), After::Nothing),
                     Ok(Ok(Err(text))) => return Err(error(ErrorKind::Failed, text)),
@@ -517,10 +527,7 @@ impl Connection {
                 }
             }
             Request::StopPhoneView { fingerprint } => {
-                self.context
-                    .requests
-                    .send(PhoneRequest::StopView { fingerprint })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::StopView { fingerprint })?;
                 done()
             }
             Request::PhoneMediaCommand {
@@ -535,15 +542,49 @@ impl Connection {
                     PhoneMediaAction::Next => MediaCommandKind::Next,
                     PhoneMediaAction::Previous => MediaCommandKind::Previous,
                 };
-                self.context
-                    .requests
-                    .send(PhoneRequest::PlayerCommand {
-                        fingerprint,
-                        player_id,
-                        command,
-                    })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::PlayerCommand {
+                    fingerprint,
+                    player_id,
+                    command,
+                })?;
                 done()
+            }
+            Request::DeviceGrants { kind, target } => {
+                let (reply, grants) = oneshot::channel();
+                let req = match kind {
+                    DeviceKind::Phone => PhoneRequest::Grants {
+                        target: target.clone(),
+                        reply,
+                    },
+                    DeviceKind::Peer => PhoneRequest::PeerGrants {
+                        target: target.clone(),
+                        reply,
+                    },
+                };
+                self.send_phone_request(req)?;
+                match time::timeout(PHONE_LIST_TIMEOUT, grants).await {
+                    Ok(Ok(Some(found))) => (
+                        Outcome::Ok(Reply::DeviceGrants(DeviceGrants {
+                            name: found.name,
+                            fingerprint: found.fingerprint,
+                            connected: found.connected,
+                            grants: found.grants,
+                        })),
+                        After::Nothing,
+                    ),
+                    Ok(Ok(None)) => {
+                        return Err(error(
+                            ErrorKind::NotFound,
+                            format!("nothing called {target} is paired"),
+                        ));
+                    }
+                    Ok(Err(_)) => {
+                        return Err(error(ErrorKind::Unavailable, "phone sessions aren't running"));
+                    }
+                    Err(_) => {
+                        return Err(error(ErrorKind::Failed, "no answer from phone sessions"));
+                    }
+                }
             }
             Request::SetPhoneGrant {
                 fingerprint,
@@ -551,49 +592,29 @@ impl Connection {
                 enabled,
             } => {
                 let (reply, result) = oneshot::channel();
-                self.context
-                    .requests
-                    .send(PhoneRequest::SetGrant {
-                        target: fingerprint.clone(),
-                        expected: Some(fingerprint),
-                        grant: grant_name(grant).to_string(),
-                        enabled,
-                        reply,
-                    })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
-                use crate::phone::GrantOutcome;
-                match time::timeout(PHONE_GRANT_TIMEOUT, result).await {
-                    Ok(Ok(GrantOutcome::Ok { warning })) => {
-                        if let Some(warning) = warning {
-                            tracing::warn!(%warning, "phone grant changed");
-                        }
-                        done()
-                    }
-                    Ok(Ok(GrantOutcome::RevokedNotSaved(why))) => {
-                        return Err(error(
-                            ErrorKind::Failed,
-                            format!("Off for now, but the saved setting couldn't be updated: {why}"),
-                        ));
-                    }
-                    Ok(Ok(GrantOutcome::NotFound)) => {
-                        return Err(error(ErrorKind::Failed, "That phone is no longer paired"));
-                    }
-                    Ok(Ok(GrantOutcome::PinChanged)) => {
-                        return Err(error(
-                            ErrorKind::Failed,
-                            "That phone was paired again with another key; try again",
-                        ));
-                    }
-                    Ok(Ok(GrantOutcome::Error(text))) => {
-                        return Err(error(ErrorKind::Failed, text));
-                    }
-                    Ok(Err(_)) => {
-                        return Err(error(ErrorKind::Unavailable, "phone sessions aren't running"));
-                    }
-                    Err(_) => {
-                        return Err(error(ErrorKind::Failed, "the change didn't finish in time"));
-                    }
-                }
+                self.send_phone_request(PhoneRequest::SetGrant {
+                    target: fingerprint.clone(),
+                    expected: Some(fingerprint),
+                    grant: grant_name(grant).to_string(),
+                    enabled,
+                    reply,
+                })?;
+                grant_outcome(time::timeout(PHONE_GRANT_TIMEOUT, result).await, "phone")?
+            }
+            Request::SetPeerGrant {
+                fingerprint,
+                grant,
+                enabled,
+            } => {
+                let (reply, result) = oneshot::channel();
+                self.send_phone_request(PhoneRequest::SetPeerGrant {
+                    target: fingerprint.clone(),
+                    expected: Some(fingerprint),
+                    grant: peer_grant_name(grant).to_string(),
+                    enabled,
+                    reply,
+                })?;
+                grant_outcome(time::timeout(PHONE_GRANT_TIMEOUT, result).await, "computer")?
             }
             Request::Transfers => {
                 let transfers = self.transfers().await;
@@ -602,22 +623,22 @@ impl Connection {
             Request::SendFilesToPhone { fingerprint, paths } => {
                 let count = paths.len();
                 let (reply, result) = oneshot::channel();
-                self.context
-                    .requests
-                    .send(PhoneRequest::SendFiles {
-                        device: fingerprint,
-                        paths,
-                        reply,
-                    })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::SendFiles {
+                    device: fingerprint,
+                    paths,
+                    reply,
+                })?;
                 match result.await {
-                    Ok(Ok(_)) => {
-                        let text = if count == 1 {
+                    Ok(Ok(id)) => {
+                        let message = if count == 1 {
                             "Sending 1 file".to_string()
                         } else {
                             format!("Sending {count} files")
                         };
-                        (Outcome::Ok(Reply::Message { text }), After::Nothing)
+                        (
+                            Outcome::Ok(Reply::TransferQueued { id, message }),
+                            After::Nothing,
+                        )
                     }
                     Ok(Err(message)) => return Err(error(ErrorKind::Failed, message)),
                     Err(_) => {
@@ -632,10 +653,7 @@ impl Connection {
                     TransferAction::Decline => FilesAction::Decline,
                     TransferAction::Cancel => FilesAction::Cancel,
                 };
-                self.context
-                    .requests
-                    .send(PhoneRequest::TransferAction { id, action, reply })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::TransferAction { id, action, reply })?;
                 match result.await {
                     Ok(Ok(())) => done(),
                     Ok(Err(message)) => return Err(error(ErrorKind::Unavailable, message)),
@@ -651,10 +669,7 @@ impl Connection {
                     .save(&self.context.config_path)
                     .await
                     .map_err(|e| error(ErrorKind::Failed, format!("couldn't save: {e}")))?;
-                self.context
-                    .requests
-                    .send(PhoneRequest::SetFilesAutoAccept { enabled })
-                    .map_err(|_| error(ErrorKind::Unavailable, "phone sessions aren't running"))?;
+                self.send_phone_request(PhoneRequest::SetFilesAutoAccept { enabled })?;
                 append_portable_log(
                     &self.context.log_path,
                     format!("hyprKvm set auto-accept from phones to {enabled}"),
@@ -662,45 +677,51 @@ impl Connection {
                 done()
             }
             Request::Diagnostics => {
-                let report = self.report().await;
+                let report = self.report();
                 (Outcome::Ok(Reply::Diagnostics { report }), After::Nothing)
             }
             Request::Quit => {
                 append_portable_log(&self.context.log_path, "quit requested from hyprKvm");
-                match &self.context.tray {
-                    Some(tray) => tray.command(TrayCommand::Quit),
-                    None => unsafe {
-                        libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM);
-                    },
-                }
+                self.context.hub.command(ReceiverCommand::Quit);
                 done()
             }
         })
     }
 
-    /// Recent transfers, newest first; empty when phones aren't served.
+    async fn download_dir(&mut self) -> Option<PathBuf> {
+        if self.download_dir.is_none() {
+            if let Some(files) = &self.context.files {
+                self.download_dir = Some(files.settings().download_dir.clone());
+            } else if let Ok(config) = self.load_config().await {
+                self.download_dir = Some(config.files.download_path());
+            }
+        }
+        self.download_dir.clone()
+    }
+
+    /// Recent transfers, newest first; empty when file transfer isn't enabled.
     async fn transfers(&mut self) -> Vec<FileTransfer> {
-        if self.download_dir.is_none()
-            && let Ok(config) = self.load_config().await
-        {
-            self.download_dir = Some(config.files.download_path());
-        }
-        let (reply, list) = oneshot::channel();
-        if self
-            .context
-            .requests
-            .send(PhoneRequest::Transfers { reply })
-            .is_err()
-        {
-            return Vec::new();
-        }
-        let list = time::timeout(PHONE_LIST_TIMEOUT, list)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
+        let folder = self.download_dir().await;
+        let list = if let Some(files) = &self.context.files {
+            files.list()
+        } else {
+            let (reply, list) = oneshot::channel();
+            if self
+                .context
+                .requests
+                .send(PhoneRequest::Transfers { reply })
+                .is_err()
+            {
+                return Vec::new();
+            }
+            time::timeout(PHONE_LIST_TIMEOUT, list)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+        };
         list.into_iter()
-            .map(|view| file_transfer(view, self.download_dir.as_deref()))
+            .map(|view| file_transfer(view, folder.as_deref()))
             .collect()
     }
 
@@ -724,51 +745,13 @@ impl Connection {
 
     fn close_pairing(&mut self) {
         if self.pairing.take().is_some() {
-            // Dropping our receiver first marks the window as unwatched.
             self.context.requests.send(PhoneRequest::ClosePairing).ok();
         }
     }
 
-    async fn snapshot(&self) -> Snapshot {
-        let mut snapshot = match self.current() {
-            Some(status) => status.snapshot,
-            None => headless_snapshot(),
-        };
-        snapshot.revision = REVISION.fetch_add(1, Ordering::Relaxed);
-        snapshot.capabilities.notifications = self.context.notifications.is_some();
-        // Paired phones that aren't connected aren't in the tray.
-        let (reply, phones) = oneshot::channel();
-        if self
-            .context
-            .requests
-            .send(PhoneRequest::List { reply })
-            .is_ok()
-            && let Ok(Ok(paired)) = time::timeout(PHONE_LIST_TIMEOUT, phones).await
-        {
-            for (name, _) in paired {
-                if !snapshot.phones.iter().any(|phone| phone.name == name) {
-                    snapshot.phones.push(PhoneState {
-                        fingerprint: String::new(),
-                        name,
-                        connected: false,
-                        round_trip_ms: None,
-                        accepts_audio: false,
-                        viewing: false,
-                        controlling: false,
-                        files: false,
-                        media: false,
-                        now_playing: None,
-                    });
-                }
-            }
-            snapshot.phones.sort_by(|a, b| a.name.cmp(&b.name));
-        }
-        snapshot
-    }
-
-    async fn report(&self) -> String {
+    fn report(&self) -> String {
         let hello = hello(&self.context);
-        let snapshot = self.snapshot().await;
+        let snapshot = self.context.hub.snapshot();
         let mut report = format!(
             "edge-kvm {} (linux)\nconfig: {}\nstate: {}\nlog: {}\nstatus: {}\n",
             hello.backend_version,
@@ -791,20 +774,6 @@ impl Connection {
 
 fn snapshot_reply(snapshot: Snapshot) -> Outcome {
     Outcome::Ok(Reply::Snapshot(Box::new(snapshot)))
-}
-
-/// A receiver run with `--no-tray` has no published status.
-pub(crate) fn headless_snapshot() -> Snapshot {
-    Snapshot {
-        summary: "Running without a tray; live status is unavailable".to_string(),
-        phones_supported: true,
-        capabilities: Capabilities {
-            phones: true,
-            listens: true,
-            ..Capabilities::default()
-        },
-        ..Snapshot::default()
-    }
 }
 
 /// Restarts with the saved settings, the same way the settings window does:
@@ -831,54 +800,73 @@ fn restart_receiver(context: &ControlContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use edge_control::{client::Client, framing::preamble};
+    use crate::{
+        files_hub::FilesSettings,
+        phone::PhoneGrants,
+        receiver_hub::{ControllerChoice, HubConfig},
+    };
+    use edge_control::{
+        client::Client,
+        framing::preamble,
+        protocol::{AudioTarget, Controller},
+    };
     use tokio::{io::AsyncWriteExt, net::UnixStream};
 
-    fn context(dir: &Path) -> (ControlContext, mpsc::UnboundedReceiver<PhoneRequest>) {
+    fn test_hub() -> (ReceiverHub, mpsc::UnboundedReceiver<ReceiverCommand>) {
+        ReceiverHub::new(HubConfig {
+            transport: "Listen: 0.0.0.0:42420".into(),
+            backend: "hyprland".into(),
+            pairing_armed: false,
+            notifications_enabled: false,
+        })
+    }
+
+    fn context(
+        dir: &Path,
+    ) -> (
+        ControlContext,
+        mpsc::UnboundedReceiver<PhoneRequest>,
+        mpsc::UnboundedReceiver<ReceiverCommand>,
+    ) {
         let (requests, received) = mpsc::unbounded_channel();
+        let (hub, commands) = test_hub();
         (
             ControlContext {
                 requests,
-                tray: None,
+                hub,
+                files: None,
                 notifications: None,
                 config_path: dir.join("receiver.toml"),
                 log_path: dir.join("receiver.log"),
             },
             received,
+            commands,
         )
     }
 
-    /// Starts a server on one end of a socket pair and hands back a client
-    /// on the other, after the leading NUL that routes it to this protocol.
     async fn connect(context: ControlContext) -> (Hello, Client, edge_control::client::Events) {
         let (client, server) = UnixStream::pair().unwrap();
         tokio::spawn(async move {
-            let (mut reader, writer) = server.into_split();
-            let mut first = [0; 1];
-            reader.read_exact(&mut first).await.unwrap();
+            let (reader, writer) = server.into_split();
             serve(reader, writer, context).await.ok();
         });
         let (reader, writer) = client.into_split();
         Client::handshake(reader, writer).await.unwrap()
     }
 
-    /// Answers phone list requests with nothing paired.
-    fn answer_lists(mut requests: mpsc::UnboundedReceiver<PhoneRequest>) {
-        tokio::spawn(async move {
-            while let Some(request) = requests.recv().await {
-                if let PhoneRequest::List { reply } = request {
-                    reply.send(Vec::new()).ok();
-                }
-            }
-        });
-    }
-
     #[tokio::test]
-    async fn hello_identifies_the_instance() {
+    async fn hello_identifies_the_instance_and_pushes_hub_and_transfer_events() {
         let dir = tempfile::tempdir().unwrap();
-        let (context, requests) = context(dir.path());
-        answer_lists(requests);
-        let (hello, client, _events) = connect(context).await;
+        let (mut ctx, _requests, _commands) = context(dir.path());
+        let files = FilesHub::new(FilesSettings::from_config(
+            &edge_common::FilesConfig::default(),
+            "Lua",
+            dir.path(),
+        ));
+        ctx.files = Some(files.clone());
+        let hub = ctx.hub.clone();
+
+        let (hello, client, mut events) = connect(ctx).await;
         assert_eq!(hello.protocol, PROTOCOL_VERSION);
         assert_eq!(hello.pid, std::process::id());
         assert!(hello.config_path.ends_with("receiver.toml"));
@@ -886,9 +874,117 @@ mod tests {
             panic!("expected a snapshot");
         };
         assert!(snapshot.revision > 0);
+
+        // Hub state change pushes Event::Snapshot immediately.
+        hub.connected("Main PC".into());
+        let Some(Event::Snapshot(pushed)) = events.recv().await else {
+            panic!("expected Snapshot event");
+        };
+        assert_eq!(pushed.peer_name.as_deref(), Some("Main PC"));
+
+        // FilesHub update pushes Event::Transfers immediately with zero polling.
+        files.update(TransferView {
+            id: [0x11; 16],
+            phone: "aa:bb".into(),
+            phone_name: "Pixel".into(),
+            incoming: true,
+            state: "receiving".into(),
+            files: vec!["photo.jpg".into()],
+            sizes: vec![42],
+            duplicates: 0,
+            done_bytes: 10,
+            total_bytes: 42,
+        });
+        let Some(Event::Transfers { transfers }) = events.recv().await else {
+            panic!("expected Transfers event");
+        };
+        assert_eq!(transfers.len(), 1);
+        assert_eq!(transfers[0].phone_name, "Pixel");
+
+        // Hub shutdown delivers Event::Stopping cleanly without a tray.
+        hub.shutdown();
+        assert_eq!(
+            events.recv().await,
+            Some(Event::Stopping { restarting: false })
+        );
     }
 
-    /// Plays the phone sessions' part for the file requests.
+    #[tokio::test]
+    async fn hub_commands_work_headless_without_a_tray() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _requests, mut commands) = context(dir.path());
+        let hub = ctx.hub.clone();
+        let (_hello, client, _events) = connect(ctx).await;
+
+        // Disconnected: SetInputForwarding is Unavailable.
+        let err = client
+            .request(Request::SetInputForwarding { enabled: false })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            edge_control::client::RequestError::Control(ControlError {
+                kind: ErrorKind::Unavailable,
+                ..
+            })
+        ));
+
+        hub.connected("Main PC".into());
+        hub.role_assignment("Lua".into(), "Main PC".into(), false, true);
+
+        client
+            .request(Request::SetInputForwarding { enabled: false })
+            .await
+            .unwrap();
+        assert!(matches!(
+            commands.recv().await,
+            Some(ReceiverCommand::SetInputForwarding(false))
+        ));
+
+        client
+            .request(Request::SetController {
+                controller: Controller::Local,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            commands.recv().await,
+            Some(ReceiverCommand::SetController(ControllerChoice::Local))
+        ));
+
+        client
+            .request(Request::SetAudio {
+                target: AudioTarget::ToPeer,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            commands.recv().await,
+            Some(ReceiverCommand::SetAudio(crate::receiver_hub::AudioChoice::Local))
+        ));
+
+        client.request(Request::ArmComputerPairing).await.unwrap();
+        assert!(matches!(
+            commands.recv().await,
+            Some(ReceiverCommand::ArmPairing)
+        ));
+
+        client.request(Request::Disconnect).await.unwrap();
+        assert!(matches!(
+            commands.recv().await,
+            Some(ReceiverCommand::Disconnect)
+        ));
+
+        client.request(Request::Reconnect).await.unwrap();
+        assert!(matches!(
+            commands.recv().await,
+            Some(ReceiverCommand::Reconnect)
+        ));
+
+        client.request(Request::Quit).await.unwrap();
+        assert!(matches!(commands.recv().await, Some(ReceiverCommand::Quit)));
+    }
+
     fn answer_files(
         mut requests: mpsc::UnboundedReceiver<PhoneRequest>,
     ) -> mpsc::UnboundedReceiver<String> {
@@ -896,9 +992,6 @@ mod tests {
         tokio::spawn(async move {
             while let Some(request) = requests.recv().await {
                 match request {
-                    PhoneRequest::List { reply } => {
-                        reply.send(Vec::new()).ok();
-                    }
                     PhoneRequest::Transfers { reply } => {
                         reply
                             .send(vec![TransferView {
@@ -921,7 +1014,7 @@ mod tests {
                         reply,
                     } => {
                         seen_tx.send(format!("send {device} {}", paths.len())).ok();
-                        reply.send(Ok("ab".into())).ok();
+                        reply.send(Ok("ab12".into())).ok();
                     }
                     PhoneRequest::TransferAction { id, action, reply } => {
                         seen_tx.send(format!("{action:?} {id}")).ok();
@@ -940,7 +1033,7 @@ mod tests {
     #[tokio::test]
     async fn file_requests_reach_the_phone_sessions() {
         let dir = tempfile::tempdir().unwrap();
-        let (context, requests) = context(dir.path());
+        let (context, requests, _commands) = context(dir.path());
         AppConfig::receiver_default()
             .save(&context.config_path)
             .await
@@ -955,10 +1048,7 @@ mod tests {
         assert_eq!(transfers.len(), 1);
         assert_eq!(transfers[0].id, "ab".repeat(16));
         assert_eq!(transfers[0].sizes, [3, 5]);
-        assert!(
-            transfers[0].folder.is_some(),
-            "incoming transfers say where files go"
-        );
+        assert!(transfers[0].folder.is_some());
 
         let reply = client
             .request(Request::SendFilesToPhone {
@@ -969,8 +1059,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             reply,
-            Reply::Message {
-                text: "Sending 2 files".into()
+            Reply::TransferQueued {
+                id: "ab12".into(),
+                message: "Sending 2 files".into(),
             }
         );
         assert_eq!(seen.recv().await.unwrap(), "send aa:bb 2");
@@ -990,32 +1081,94 @@ mod tests {
             .unwrap();
         assert_eq!(seen.recv().await.unwrap(), "auto false");
         let saved = AppConfig::load(&context.config_path).await.unwrap();
-        assert!(!saved.files.auto_accept_phones, "the setting is saved too");
+        assert!(!saved.files.auto_accept_phones);
     }
 
     #[tokio::test]
-    async fn grant_changes_reach_the_phone_sessions_and_report_failures() {
-        use crate::phone::GrantOutcome;
+    async fn grant_queries_and_changes_report_typed_errors() {
         let dir = tempfile::tempdir().unwrap();
-        let (context, mut requests) = context(dir.path());
+        let (context, mut requests, _commands) = context(dir.path());
         let (seen_tx, mut seen) = mpsc::unbounded_channel();
         tokio::spawn(async move {
-            let mut answers = [GrantOutcome::Ok { warning: None }, GrantOutcome::PinChanged].into_iter();
+            let mut phone_answers = [
+                GrantOutcome::Ok { warning: None },
+                GrantOutcome::PinChanged,
+                GrantOutcome::NotFound,
+            ]
+            .into_iter();
             while let Some(request) = requests.recv().await {
-                if let PhoneRequest::SetGrant {
-                    target,
-                    expected,
-                    grant,
-                    enabled,
-                    reply,
-                } = request
-                {
-                    let _ = seen_tx.send((target, expected, grant, enabled));
-                    let _ = reply.send(answers.next().unwrap());
+                match request {
+                    PhoneRequest::Grants { target, reply } => {
+                        let found = (target == "Pixel").then(|| PhoneGrants {
+                            name: "Pixel".into(),
+                            fingerprint: "aa:bb".into(),
+                            connected: true,
+                            grants: vec![("media".into(), true), ("files".into(), false)],
+                        });
+                        let _ = reply.send(found);
+                    }
+                    PhoneRequest::PeerGrants { target, reply } => {
+                        let found = (target == "Main PC").then(|| PhoneGrants {
+                            name: "Main PC".into(),
+                            fingerprint: "cc:dd".into(),
+                            connected: false,
+                            grants: vec![("files".into(), true)],
+                        });
+                        let _ = reply.send(found);
+                    }
+                    PhoneRequest::SetGrant {
+                        target,
+                        expected,
+                        grant,
+                        enabled,
+                        reply,
+                    } => {
+                        let _ = seen_tx.send((target, expected, grant, enabled));
+                        let _ = reply.send(phone_answers.next().unwrap());
+                    }
+                    PhoneRequest::SetPeerGrant {
+                        target,
+                        expected,
+                        grant,
+                        enabled,
+                        reply,
+                    } => {
+                        let _ = seen_tx.send((target, expected, grant, enabled));
+                        let _ = reply.send(GrantOutcome::Ok { warning: None });
+                    }
+                    _ => {}
                 }
             }
         });
         let (_hello, client, _events) = connect(context.clone()).await;
+
+        let Reply::DeviceGrants(grants) = client
+            .request(Request::DeviceGrants {
+                kind: DeviceKind::Phone,
+                target: "Pixel".into(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected DeviceGrants");
+        };
+        assert_eq!(grants.fingerprint, "aa:bb");
+        assert!(grants.connected);
+
+        let missing = client
+            .request(Request::DeviceGrants {
+                kind: DeviceKind::Phone,
+                target: "Ghost".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            missing,
+            edge_control::client::RequestError::Control(ControlError {
+                kind: ErrorKind::NotFound,
+                ..
+            })
+        ));
 
         client
             .request(Request::SetPhoneGrant {
@@ -1028,10 +1181,9 @@ mod tests {
         assert_eq!(
             seen.recv().await.unwrap(),
             ("aa:bb".into(), Some("aa:bb".into()), "media".into(), true),
-            "the fingerprint is both the target and the pin it must still be"
         );
 
-        let error = client
+        let conflict = client
             .request(Request::SetPhoneGrant {
                 fingerprint: "aa:bb".into(),
                 grant: PhoneGrant::Files,
@@ -1039,19 +1191,70 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("paired again"), "{error}");
+        assert!(matches!(
+            conflict,
+            edge_control::client::RequestError::Control(ControlError {
+                kind: ErrorKind::Conflict,
+                ..
+            })
+        ));
         assert_eq!(seen.recv().await.unwrap().2, "files");
+
+        let not_found = client
+            .request(Request::SetPhoneGrant {
+                fingerprint: "aa:bb".into(),
+                grant: PhoneGrant::Files,
+                enabled: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            not_found,
+            edge_control::client::RequestError::Control(ControlError {
+                kind: ErrorKind::NotFound,
+                ..
+            })
+        ));
+        let _ = seen.recv().await.unwrap();
+
+        client
+            .request(Request::SetPeerGrant {
+                fingerprint: "cc:dd".into(),
+                grant: PeerGrant::Files,
+                enabled: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.recv().await.unwrap(),
+            ("cc:dd".into(), Some("cc:dd".into()), "files".into(), false),
+        );
+    }
+
+    #[tokio::test]
+    async fn bad_preamble_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (context, _requests, _commands) = context(dir.path());
+        let (client, server) = UnixStream::pair().unwrap();
+        let served = tokio::spawn(async move {
+            let (reader, writer) = server.into_split();
+            serve(reader, writer, context).await
+        });
+        let (_reader, mut writer) = client.into_split();
+        writer.write_all(b"status\n\n").await.unwrap();
+        assert!(matches!(
+            served.await.unwrap(),
+            Err(FrameError::BadPreamble)
+        ));
     }
 
     #[tokio::test]
     async fn other_protocol_versions_are_told_and_closed() {
         let dir = tempfile::tempdir().unwrap();
-        let (context, _requests) = context(dir.path());
+        let (context, _requests, _commands) = context(dir.path());
         let (client, server) = UnixStream::pair().unwrap();
         tokio::spawn(async move {
-            let (mut reader, writer) = server.into_split();
-            let mut first = [0; 1];
-            reader.read_exact(&mut first).await.unwrap();
+            let (reader, writer) = server.into_split();
             serve(reader, writer, context).await.ok();
         });
         let (mut reader, mut writer) = client.into_split();
@@ -1075,13 +1278,10 @@ mod tests {
     #[tokio::test]
     async fn malformed_requests_get_an_error_and_the_connection_survives() {
         let dir = tempfile::tempdir().unwrap();
-        let (context, requests) = context(dir.path());
-        answer_lists(requests);
+        let (context, _requests, _commands) = context(dir.path());
         let (client, server) = UnixStream::pair().unwrap();
         tokio::spawn(async move {
-            let (mut reader, writer) = server.into_split();
-            let mut first = [0; 1];
-            reader.read_exact(&mut first).await.unwrap();
+            let (reader, writer) = server.into_split();
             serve(reader, writer, context).await.ok();
         });
         let (mut reader, mut writer) = client.into_split();
@@ -1117,12 +1317,10 @@ mod tests {
     #[tokio::test]
     async fn oversized_frames_close_the_connection() {
         let dir = tempfile::tempdir().unwrap();
-        let (context, _requests) = context(dir.path());
+        let (context, _requests, _commands) = context(dir.path());
         let (client, server) = UnixStream::pair().unwrap();
         let served = tokio::spawn(async move {
-            let (mut reader, writer) = server.into_split();
-            let mut first = [0; 1];
-            reader.read_exact(&mut first).await.unwrap();
+            let (reader, writer) = server.into_split();
             serve(reader, writer, context).await
         });
         let (mut reader, mut writer) = client.into_split();
@@ -1136,29 +1334,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tray_actions_are_refused_without_a_tray() {
-        let dir = tempfile::tempdir().unwrap();
-        let (context, requests) = context(dir.path());
-        answer_lists(requests);
-        let (_, client, _events) = connect(context).await;
-        let error = client
-            .request(Request::SetInputForwarding { enabled: true })
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            edge_control::client::RequestError::Control(ControlError {
-                kind: ErrorKind::Unsupported,
-                ..
-            })
-        ));
-    }
-
-    #[tokio::test]
     async fn invalid_saves_leave_the_file_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let (context, requests) = context(dir.path());
-        answer_lists(requests);
+        let (context, _requests, _commands) = context(dir.path());
         let config = AppConfig::receiver_default();
         config.save(&context.config_path).await.unwrap();
         let before = std::fs::read_to_string(&context.config_path).unwrap();
@@ -1184,7 +1362,6 @@ mod tests {
             before
         );
 
-        // A draft made from older settings is refused rather than applied.
         let mut stale = base.clone();
         stale.device_name = "Somewhere else".into();
         draft.port = "42421".into();
@@ -1208,8 +1385,7 @@ mod tests {
     #[tokio::test]
     async fn validation_reports_fields_without_writing() {
         let dir = tempfile::tempdir().unwrap();
-        let (context, requests) = context(dir.path());
-        answer_lists(requests);
+        let (context, _requests, _commands) = context(dir.path());
         AppConfig::receiver_default()
             .save(&context.config_path)
             .await
@@ -1233,7 +1409,7 @@ mod tests {
     #[tokio::test]
     async fn phone_pairing_reports_the_phone_and_closing_cancels_it() {
         let dir = tempfile::tempdir().unwrap();
-        let (context, mut requests) = context(dir.path());
+        let (context, mut requests, _commands) = context(dir.path());
         let (_, client, mut events) = connect(context.clone()).await;
 
         let request = tokio::spawn(async move {
@@ -1265,7 +1441,6 @@ mod tests {
             }))
         );
 
-        // A second pairing, abandoned by the UI going away.
         let request = tokio::spawn(async move {
             client.request(Request::StartPhonePairing).await.unwrap();
             client

@@ -2215,114 +2215,6 @@ mod capture {
         }
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::{
-            InputSupervisorSnapshot, full_pipeline_stalled, game_guard_should_block,
-            hook_needs_repair, raw_input_stalled, remote_cursor_at_return_edge,
-        };
-        use edge_common::GameCompatibilityMode;
-        use edge_geometry::{Point, Size};
-        use edge_protocol::Edge;
-
-        #[test]
-        fn game_guard_modes_apply_expected_policy() {
-            assert!(game_guard_should_block(
-                GameCompatibilityMode::Compatible,
-                true,
-                false
-            ));
-            assert!(!game_guard_should_block(
-                GameCompatibilityMode::Borderless,
-                true,
-                false
-            ));
-            assert!(game_guard_should_block(
-                GameCompatibilityMode::Borderless,
-                false,
-                true
-            ));
-            assert!(!game_guard_should_block(
-                GameCompatibilityMode::AlwaysEnabled,
-                true,
-                true
-            ));
-        }
-
-        #[test]
-        fn watchdog_only_repairs_when_raw_input_outpaces_a_hook() {
-            assert!(hook_needs_repair(11, 10, 4, 4, true));
-            assert!(!hook_needs_repair(10, 10, 4, 4, true));
-            assert!(!hook_needs_repair(11, 10, 5, 4, true));
-            assert!(!hook_needs_repair(11, 10, 4, 4, false));
-        }
-
-        #[test]
-        fn supervisor_detects_system_input_missing_from_both_workers() {
-            let previous = input_snapshot(10, 20, 30, 40, 100);
-            let stalled = input_snapshot(10, 20, 30, 40, 101);
-            let healthy = input_snapshot(11, 20, 31, 40, 102);
-
-            assert!(full_pipeline_stalled(stalled, previous));
-            assert!(!full_pipeline_stalled(healthy, stalled));
-        }
-
-        #[test]
-        fn supervisor_detects_raw_input_worker_lag() {
-            let previous = input_snapshot(10, 20, 30, 40, 100);
-            let hook_only = input_snapshot(10, 20, 31, 40, 101);
-            let both = input_snapshot(11, 20, 32, 40, 102);
-
-            assert!(raw_input_stalled(hook_only, previous));
-            assert!(!raw_input_stalled(both, hook_only));
-        }
-
-        fn input_snapshot(
-            raw_mouse: u64,
-            raw_keyboard: u64,
-            hook_mouse: u64,
-            hook_keyboard: u64,
-            system_last_input: u32,
-        ) -> InputSupervisorSnapshot {
-            InputSupervisorSnapshot {
-                raw_mouse,
-                raw_keyboard,
-                hook_mouse,
-                hook_keyboard,
-                system_last_input: Some(system_last_input),
-            }
-        }
-
-        #[test]
-        fn controller_validates_the_remote_return_edge() {
-            let size = Size {
-                width: 1920,
-                height: 1080,
-            };
-            assert!(!remote_cursor_at_return_edge(
-                Edge::Left,
-                Point {
-                    x: 1887.0,
-                    y: 500.0
-                },
-                size
-            ));
-            assert!(remote_cursor_at_return_edge(
-                Edge::Left,
-                Point {
-                    x: 1910.0,
-                    y: 500.0
-                },
-                size
-            ));
-            assert!(remote_cursor_at_return_edge(
-                Edge::Right,
-                Point { x: 8.0, y: 500.0 },
-                size
-            ));
-        }
-    }
-
     #[derive(Debug, Clone, Copy)]
     struct LocalBounds {
         left: i32,
@@ -2523,6 +2415,114 @@ mod capture {
             )
         };
         (!cursor.is_null()).then_some(cursor)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{
+            InputSupervisorSnapshot, full_pipeline_stalled, game_guard_should_block,
+            hook_needs_repair, raw_input_stalled, remote_cursor_at_return_edge,
+        };
+        use edge_common::GameCompatibilityMode;
+        use edge_geometry::{Point, Size};
+        use edge_protocol::Edge;
+
+        #[test]
+        fn game_guard_modes_apply_expected_policy() {
+            assert!(game_guard_should_block(
+                GameCompatibilityMode::Compatible,
+                true,
+                false
+            ));
+            assert!(!game_guard_should_block(
+                GameCompatibilityMode::Borderless,
+                true,
+                false
+            ));
+            assert!(game_guard_should_block(
+                GameCompatibilityMode::Borderless,
+                false,
+                true
+            ));
+            assert!(!game_guard_should_block(
+                GameCompatibilityMode::AlwaysEnabled,
+                true,
+                true
+            ));
+        }
+
+        #[test]
+        fn watchdog_only_repairs_when_raw_input_outpaces_a_hook() {
+            assert!(hook_needs_repair(11, 10, 4, 4, true));
+            assert!(!hook_needs_repair(10, 10, 4, 4, true));
+            assert!(!hook_needs_repair(11, 10, 5, 4, true));
+            assert!(!hook_needs_repair(11, 10, 4, 4, false));
+        }
+
+        #[test]
+        fn supervisor_detects_system_input_missing_from_both_workers() {
+            let previous = input_snapshot(10, 20, 30, 40, 100);
+            let stalled = input_snapshot(10, 20, 30, 40, 101);
+            let healthy = input_snapshot(11, 20, 31, 40, 102);
+
+            assert!(full_pipeline_stalled(stalled, previous));
+            assert!(!full_pipeline_stalled(healthy, stalled));
+        }
+
+        #[test]
+        fn supervisor_detects_raw_input_worker_lag() {
+            let previous = input_snapshot(10, 20, 30, 40, 100);
+            let hook_only = input_snapshot(10, 20, 31, 40, 101);
+            let both = input_snapshot(11, 20, 32, 40, 102);
+
+            assert!(raw_input_stalled(hook_only, previous));
+            assert!(!raw_input_stalled(both, hook_only));
+        }
+
+        fn input_snapshot(
+            raw_mouse: u64,
+            raw_keyboard: u64,
+            hook_mouse: u64,
+            hook_keyboard: u64,
+            system_last_input: u32,
+        ) -> InputSupervisorSnapshot {
+            InputSupervisorSnapshot {
+                raw_mouse,
+                raw_keyboard,
+                hook_mouse,
+                hook_keyboard,
+                system_last_input: Some(system_last_input),
+            }
+        }
+
+        #[test]
+        fn controller_validates_the_remote_return_edge() {
+            let size = Size {
+                width: 1920,
+                height: 1080,
+            };
+            assert!(!remote_cursor_at_return_edge(
+                Edge::Left,
+                Point {
+                    x: 1887.0,
+                    y: 500.0
+                },
+                size
+            ));
+            assert!(remote_cursor_at_return_edge(
+                Edge::Left,
+                Point {
+                    x: 1910.0,
+                    y: 500.0
+                },
+                size
+            ));
+            assert!(remote_cursor_at_return_edge(
+                Edge::Right,
+                Point { x: 8.0, y: 500.0 },
+                size
+            ));
+        }
     }
 }
 
@@ -2841,17 +2841,6 @@ mod tray {
                 unsafe { DestroyWindow(hwnd) };
             }
             _ => {}
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::tray_notification_event;
-
-        #[test]
-        fn extracts_version_four_notification_from_low_word() {
-            let encoded = ((1_u32 << 16) | 0x0205) as isize;
-            assert_eq!(tray_notification_event(encoded), 0x0205);
         }
     }
 
@@ -3265,6 +3254,17 @@ mod tray {
         let dx = (x - cx) / rx;
         let dy = (y - cy) / ry;
         dx * dx + dy * dy <= 1.0
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::tray_notification_event;
+
+        #[test]
+        fn extracts_version_four_notification_from_low_word() {
+            let encoded = ((1_u32 << 16) | 0x0205) as isize;
+            assert_eq!(tray_notification_event(encoded), 0x0205);
+        }
     }
 }
 

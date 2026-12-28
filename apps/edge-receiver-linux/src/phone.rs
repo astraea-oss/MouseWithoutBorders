@@ -63,8 +63,8 @@ use crate::{
     phone_media::{self, PhoneMedia},
     phone_pairing::{PAIRING_WINDOW, PairingRefusal, PairingWindow, lan_addresses, pairing_uri},
     phone_players::{self, PhonePlayers, Publishing},
+    receiver_hub::ReceiverHub,
     recv_clipboard_change, reject_pairing,
-    tray::ReceiverTrayHandle,
 };
 
 /// Unacknowledged data may wait this long before the kernel drops a phone's
@@ -399,10 +399,6 @@ pub(crate) enum PhoneRequest {
         name: String,
         reply: oneshot::Sender<Result<bool, String>>,
     },
-    /// `list-phones`: paired phones and whether each is connected.
-    List {
-        reply: oneshot::Sender<Vec<(String, bool)>>,
-    },
     /// From the tray: start a stream this way with a connected phone, or
     /// stop its stream with `None`.
     Audio {
@@ -576,7 +572,7 @@ struct SessionContext {
     /// The phone understands "already there" results.
     files_duplicates: bool,
     remote_owner: Arc<tokio::sync::Mutex<()>>,
-    tray: Option<ReceiverTrayHandle>,
+    hub: Option<ReceiverHub>,
 }
 
 /// What a phone session needs to sync the clipboard: the receiver's
@@ -654,7 +650,7 @@ pub(crate) struct PhoneSessions {
     paired_watcher: Option<oneshot::Sender<String>>,
     requests_tx: mpsc::UnboundedSender<PhoneRequest>,
     requests_rx: mpsc::UnboundedReceiver<PhoneRequest>,
-    tray: Option<ReceiverTrayHandle>,
+    hub: Option<ReceiverHub>,
     /// Bumped on every grant change; sessions report it to the phone.
     grant_generation: u64,
     media_hub: Option<MediaHub>,
@@ -687,7 +683,7 @@ impl PhoneSessions {
             paired_watcher: None,
             requests_tx,
             requests_rx,
-            tray: None,
+            hub: None,
             grant_generation: 0,
             media_hub: None,
             files_hub: None,
@@ -705,14 +701,14 @@ impl PhoneSessions {
         pins.save(pins_path).await
     }
 
-    /// Shows connected phones in the tray and takes audio requests from it.
-    pub async fn set_tray(&mut self, tray: ReceiverTrayHandle) {
-        tray.set_phone_requests(self.requests()).await;
-        if let Some(hub) = &self.files_hub {
-            tray.set_received_dir(hub.settings().download_dir.clone())
-                .await;
+    /// Connects phone state, paired-phone inventory, and commands to the hub.
+    pub fn set_hub(&mut self, hub: ReceiverHub, pins: &PinStore) {
+        hub.set_phone_requests(self.requests());
+        if let Some(files) = &self.files_hub {
+            hub.set_received_dir(files.settings().download_dir.clone());
         }
-        self.tray = Some(tray);
+        hub.set_paired_phones(pins.phones.keys().cloned().collect());
+        self.hub = Some(hub);
     }
 
     /// Enables showing phone notifications on the desktop.
@@ -871,7 +867,7 @@ impl PhoneSessions {
                 .filter(|_| advertises(FILE_TRANSFER_EXTENSION)),
             files_duplicates: advertises(FILE_DUPLICATES_EXTENSION),
             remote_owner: self.remote_owner.clone(),
-            tray: self.tray.clone(),
+            hub: self.hub.clone(),
         };
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (exited_tx, exited) = watch::channel(());
@@ -879,12 +875,12 @@ impl PhoneSessions {
             // Dropped when the task ends or is aborted, closing `exited`.
             let _exited = exited_tx;
             let name = context.name.clone();
-            let tray = context.tray.clone();
+            let hub = context.hub.clone();
             let fingerprint = context.fingerprint.clone();
             let result =
                 run_phone_session(session, hello, entry, context, timings, commands_rx).await;
-            if let Some(tray) = tray {
-                tray.phone_disconnected(fingerprint).await;
+            if let Some(hub) = hub {
+                hub.phone_disconnected(&fingerprint);
             }
             let message = match result {
                 Ok(()) => format!("phone {name} disconnected"),
@@ -1001,15 +997,6 @@ impl PhoneSessions {
                     append_portable_log(&self.log_path, format!("unpaired phone {name}"));
                 }
                 reply.send(result).ok();
-            }
-            PhoneRequest::List { reply } => {
-                let connected: Vec<&str> = self.connected().collect();
-                let phones = pins
-                    .phones
-                    .keys()
-                    .map(|name| (name.clone(), connected.contains(&name.as_str())))
-                    .collect();
-                reply.send(phones).ok();
             }
             PhoneRequest::Audio {
                 fingerprint,
@@ -1343,8 +1330,8 @@ impl PhoneSessions {
             .collect();
         for fingerprint in stopped {
             self.sessions.remove(&fingerprint);
-            if let Some(tray) = &self.tray {
-                tray.phone_disconnected(fingerprint).await;
+            if let Some(hub) = &self.hub {
+                hub.phone_disconnected(&fingerprint);
             }
         }
     }
@@ -1435,6 +1422,9 @@ impl PhoneSessions {
         }
         // Saved: only now is the token used up.
         self.pairing = None;
+        if let Some(hub) = &self.hub {
+            hub.set_paired_phones(pins.phones.keys().cloned().collect());
+        }
         if let Some(watcher) = self.paired_watcher.take() {
             watcher.send(name.to_string()).ok();
         }
@@ -1462,8 +1452,9 @@ impl PhoneSessions {
             Some(hub) => hub.remove_phone(&removed.fingerprint).await,
             None => Ok(()),
         };
-        if let Some(tray) = &self.tray {
-            tray.phone_disconnected(removed.fingerprint.clone()).await;
+        if let Some(hub) = &self.hub {
+            hub.phone_disconnected(&removed.fingerprint);
+            hub.set_paired_phones(pins.phones.keys().cloned().collect());
         }
         let cache = edge_common::default_state_dir()
             .join("phone-notifications")
@@ -1639,14 +1630,13 @@ async fn run_phone_session(
         Entry::Pinned(phone) => phone,
         Entry::Pairing => pair_phone(&mut frames, &mut writer, &context).await?,
     };
-    if let Some(tray) = &context.tray {
-        tray.phone_connected(
+    if let Some(hub) = &context.hub {
+        hub.phone_connected(
             context.fingerprint.clone(),
             context.name.clone(),
             context.accepts_audio_invite,
             phone.grant_names(),
-        )
-        .await;
+        );
     }
     if context.accepts_grants {
         send(
@@ -1771,24 +1761,22 @@ async fn run_phone_session(
         let audio_now = audio.as_ref().map(|running| running.direction);
         if audio_now != reported_audio {
             reported_audio = audio_now;
-            if let Some(tray) = &context.tray {
-                tray.phone_audio(context.fingerprint.clone(), audio_now)
-                    .await;
+            if let Some(hub) = &context.hub {
+                hub.phone_audio(&context.fingerprint, audio_now);
             }
         }
         let view_now = remote.as_ref().map(|view| view.control);
         if view_now != reported_view {
             reported_view = view_now;
-            if let Some(tray) = &context.tray {
-                tray.phone_view(context.fingerprint.clone(), view_now).await;
+            if let Some(hub) = &context.hub {
+                hub.phone_view(&context.fingerprint, view_now);
             }
         }
         let playing_now = phone_players.as_ref().and_then(PhonePlayers::now_playing);
         if playing_now != reported_playing {
             reported_playing = playing_now.clone();
-            if let Some(tray) = &context.tray {
-                tray.phone_now_playing(context.fingerprint.clone(), playing_now)
-                    .await;
+            if let Some(hub) = &context.hub {
+                hub.phone_now_playing(&context.fingerprint, playing_now);
             }
         }
         tokio::select! {
@@ -1846,8 +1834,8 @@ async fn run_phone_session(
                         }
                         writer.purge("files").await;
                     }
-                    if let Some(tray) = &context.tray {
-                        tray.phone_grants(context.fingerprint.clone(), phone.grant_names()).await;
+                    if let Some(hub) = &context.hub {
+                        hub.phone_grants(&context.fingerprint, phone.grant_names());
                     }
                     if !reconnect {
                         send(&mut writer, &Frame::Phone(PhoneEvent::GrantsChanged {
@@ -2068,9 +2056,8 @@ async fn run_phone_session(
                                     "phone round trip"
                                 );
                             }
-                            if let Some(tray) = &context.tray {
-                                tray.phone_round_trip(context.fingerprint.clone(), sent.elapsed())
-                                    .await;
+                            if let Some(hub) = &context.hub {
+                                hub.phone_round_trip(&context.fingerprint, sent.elapsed());
                             }
                         }
                     }
@@ -2152,7 +2139,7 @@ async fn run_phone_session(
                             } else if control {
                                 if !phone.allowed_features.contains(&PhoneFeature::RemoteInput) {
                                     error = Some("Touch control permission is not granted to this phone".to_string());
-                                } else if context.tray.as_ref().is_none_or(|t| t.status().borrow().remote_input_busy) {
+                                } else if context.hub.as_ref().is_none_or(ReceiverHub::remote_input_busy) {
                                     error = Some("The computer is under KVM control or its control state is unavailable".into());
                                 } else {
                                     match context.remote_owner.clone().try_lock_owned() {
@@ -2164,7 +2151,7 @@ async fn run_phone_session(
                         }
                         let active = enabled && error.is_none();
                         send(&mut writer, &Frame::Phone(PhoneEvent::RemoteViewStatus { view_id, active, control: active && control, error })).await?;
-                        if active { remote = Some(crate::phone_remote_view::RemoteView::start(view_id, control, remote_clipboard.clone(), owner, context.tray.as_ref().map(|t| t.status()), context.accepts_remote_chunks, remote_size, context.accepts_remote_video)); }
+                        if active { remote = Some(crate::phone_remote_view::RemoteView::start(view_id, control, remote_clipboard.clone(), owner, context.hub.as_ref().map(ReceiverHub::subscribe), context.accepts_remote_chunks, remote_size, context.accepts_remote_video)); }
                     }
                     PhoneFrame::RemoteSize(width, height) => {
                         anyhow::ensure!(context.accepts_remote_chunks, "remote view chunks were not negotiated");
@@ -2199,7 +2186,7 @@ async fn run_phone_session(
                     }
                     PhoneFrame::RemoteInput(view_id, frame_id, action) => {
                         anyhow::ensure!(context.accepts_remote_view, "remote view was not negotiated");
-                        let result = if context.tray.as_ref().is_none_or(|t| t.status().borrow().remote_input_busy) {
+                        let result = if context.hub.as_ref().is_none_or(ReceiverHub::remote_input_busy) {
                             Err(anyhow::anyhow!("Computer control is currently unavailable"))
                         } else {
                             remote.as_ref().filter(|v| v.view_id == view_id)
@@ -2473,7 +2460,7 @@ pub(crate) async fn assert_history_failure_keeps_phone_connected(
             files: None,
             files_duplicates: false,
             remote_owner: Arc::default(),
-            tray: None,
+            hub: None,
         };
         let (_commands, commands) = mpsc::unbounded_channel();
         let _ = run_phone_session(
@@ -2727,7 +2714,7 @@ mod tests {
                 files: None,
                 files_duplicates: false,
                 remote_owner: Arc::default(),
-                tray: None,
+                hub: None,
             };
             let (_commands, commands) = mpsc::unbounded_channel();
             let result = run_phone_session(session, hello, entry, context, timings, commands).await;
