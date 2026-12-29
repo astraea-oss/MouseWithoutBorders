@@ -1,15 +1,16 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     fs::File,
-    io::{Seek, SeekFrom, Write},
+    io::{ErrorKind, Seek, SeekFrom, Write},
     os::fd::{AsFd, FromRawFd},
-    sync::{Arc, Mutex},
-    time::Instant,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 
 use edge_protocol::{InputEvent, MouseButton};
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle,
+    backend::WaylandError,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{wl_keyboard, wl_pointer, wl_registry, wl_seat},
 };
@@ -50,6 +51,17 @@ const XKB_KEYMAP: &str = r#"xkb_keymap {
 };
 "#;
 const WHEEL_AXIS_STEP: f64 = 15.0;
+/// How often a full compositor socket is tried again.
+const RETRY_INTERVAL: Duration = Duration::from_millis(4);
+/// How long a caller that needs its input applied now waits for the socket.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+/// Input still waiting this long after its backend was dropped is given up.
+const ABANDONED_TIMEOUT: Duration = Duration::from_secs(5);
+/// Shorter waits are normal scheduling and not worth a log line.
+const SLOW_READ_WARNING: Duration = Duration::from_millis(100);
+/// Motion is merged while waiting, so only a compositor that stopped reading
+/// altogether can collect this many events.
+const MAX_WAITING_EVENTS: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct HyprlandVirtualInputBackend {
@@ -63,26 +75,42 @@ impl HyprlandVirtualInputBackend {
         })
     }
 
+    /// Sends one event. If Hyprland's socket is full the event waits its turn
+    /// and is sent in the background, so this never blocks or fails for that.
     pub async fn inject(&self, event: InputEvent) -> Result<()> {
-        let mut sender = self
-            .sender
-            .lock()
-            .map_err(|_| LinuxInputError::HyprlandVirtualInputLockPoisoned)?;
-        sender.inject(event)
+        let mut sender = lock(&self.sender)?;
+        sender.dispatch_pending()?;
+        sender.waiting.push(event)?;
+        if !sender.send_waiting()? && !sender.retrying {
+            sender.retrying = true;
+            tokio::spawn(retry_waiting(Arc::clone(&self.sender)));
+        }
+        Ok(())
     }
 
     /// Absolute motion in the compositor's full logical desktop bounding box.
     /// A roundtrip makes the motion precede any following guarded click.
     pub async fn move_absolute(&self, x: u32, y: u32, width: u32, height: u32) -> Result<()> {
-        let mut sender = self
-            .sender
-            .lock()
-            .map_err(|_| LinuxInputError::HyprlandVirtualInputLockPoisoned)?;
         if width == 0 || height == 0 || x >= width || y >= height {
             return Err(LinuxInputError::HyprlandVirtualInputInit(
                 "absolute pointer coordinate outside desktop".into(),
             ));
         }
+        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        let mut sender = loop {
+            {
+                let mut sender = lock(&self.sender)?;
+                if sender.send_waiting()? {
+                    break sender;
+                }
+                if Instant::now() >= deadline {
+                    return Err(LinuxInputError::HyprlandVirtualInputStalled(
+                        sender.waiting.events.len(),
+                    ));
+                }
+            }
+            tokio::time::sleep(RETRY_INTERVAL).await;
+        };
         let time = sender.time_ms();
         sender.pointer.motion_absolute(time, x, y, width, height);
         sender.pointer.frame();
@@ -91,12 +119,113 @@ impl HyprlandVirtualInputBackend {
         } = &mut *sender;
         event_queue
             .roundtrip(state)
-            .map_err(|e| LinuxInputError::HyprlandVirtualInputInit(e.to_string()))?;
+            .map_err(|e| LinuxInputError::HyprlandVirtualInputConnection(e.to_string()))?;
         Ok(())
     }
 
     pub async fn all_keys_up(&self) -> Result<()> {
         self.inject(InputEvent::AllKeysUp).await
+    }
+}
+
+fn lock(sender: &Mutex<HyprlandVirtualInput>) -> Result<MutexGuard<'_, HyprlandVirtualInput>> {
+    sender
+        .lock()
+        .map_err(|_| LinuxInputError::HyprlandVirtualInputLockPoisoned)
+}
+
+/// Sends waiting input once Hyprland reads again. Holding the backend keeps a
+/// release that was queued just before the backend was dropped.
+async fn retry_waiting(sender: Arc<Mutex<HyprlandVirtualInput>>) {
+    let blocked_at = Instant::now();
+    loop {
+        tokio::time::sleep(RETRY_INTERVAL).await;
+        let Ok(mut input) = sender.lock() else {
+            return;
+        };
+        let waited = blocked_at.elapsed();
+        match input.send_waiting() {
+            Ok(true) => {
+                input.retrying = false;
+                if waited >= SLOW_READ_WARNING {
+                    tracing::warn!(
+                        waited_ms = waited.as_millis(),
+                        "Hyprland was slow to read virtual input; delivered it late"
+                    );
+                }
+                return;
+            }
+            Ok(false) => {
+                if waited >= ABANDONED_TIMEOUT && Arc::strong_count(&sender) == 1 {
+                    tracing::warn!("Hyprland stopped reading virtual input; gave up on it");
+                    return;
+                }
+            }
+            Err(error) => {
+                // The connection remembers its error, so the next inject
+                // reports it to the session.
+                input.retrying = false;
+                tracing::warn!(%error, "failed to send waiting virtual input");
+                return;
+            }
+        }
+    }
+}
+
+/// Where [`WaitingInput`] sends events.
+trait InputSink {
+    fn write(&mut self, event: InputEvent);
+    /// Returns false if the socket is full and data is still unsent.
+    fn flush(&mut self) -> Result<bool>;
+}
+
+/// Events in order, held back while the compositor's socket is full.
+///
+/// Nothing more is written to the Wayland connection until its earlier data
+/// went out: its buffer is small, and overflowing it breaks the connection
+/// for good.
+#[derive(Debug, Default)]
+struct WaitingInput {
+    events: VecDeque<InputEvent>,
+    unflushed: bool,
+}
+
+impl WaitingInput {
+    fn push(&mut self, event: InputEvent) -> Result<()> {
+        if let InputEvent::PointerMotion { dx, dy } = event
+            && let Some(InputEvent::PointerMotion {
+                dx: waiting_dx,
+                dy: waiting_dy,
+            }) = self.events.back_mut()
+        {
+            *waiting_dx += dx;
+            *waiting_dy += dy;
+            return Ok(());
+        }
+        if self.events.len() >= MAX_WAITING_EVENTS {
+            return Err(LinuxInputError::HyprlandVirtualInputStalled(
+                self.events.len(),
+            ));
+        }
+        self.events.push_back(event);
+        Ok(())
+    }
+
+    /// Sends what it can; false means the socket is full.
+    fn send(&mut self, sink: &mut impl InputSink) -> Result<bool> {
+        loop {
+            if self.unflushed {
+                if !sink.flush()? {
+                    return Ok(false);
+                }
+                self.unflushed = false;
+            }
+            let Some(event) = self.events.pop_front() else {
+                return Ok(true);
+            };
+            sink.write(event);
+            self.unflushed = true;
+        }
     }
 }
 
@@ -112,6 +241,9 @@ struct HyprlandVirtualInput {
     pressed_buttons: BTreeSet<u32>,
     modifiers: ModifierState,
     started_at: Instant,
+    waiting: WaitingInput,
+    /// A background task is already sending `waiting`.
+    retrying: bool,
 }
 
 unsafe impl Send for HyprlandVirtualInput {}
@@ -164,12 +296,19 @@ impl HyprlandVirtualInput {
             pressed_buttons: BTreeSet::new(),
             modifiers: ModifierState::default(),
             started_at: Instant::now(),
+            waiting: WaitingInput::default(),
+            retrying: false,
         })
     }
 
-    fn inject(&mut self, event: InputEvent) -> Result<()> {
-        self.dispatch_pending()?;
+    fn send_waiting(&mut self) -> Result<bool> {
+        let mut waiting = std::mem::take(&mut self.waiting);
+        let sent = waiting.send(self);
+        self.waiting = waiting;
+        sent
+    }
 
+    fn write_event(&mut self, event: InputEvent) {
         match event {
             InputEvent::PointerMotion { dx, dy } => {
                 self.pointer.motion(self.time_ms(), dx, dy);
@@ -238,10 +377,6 @@ impl HyprlandVirtualInput {
             }
             InputEvent::AllKeysUp => self.all_keys_up(),
         }
-
-        self.connection
-            .flush()
-            .map_err(|err| LinuxInputError::HyprlandVirtualInputInit(err.to_string()))
     }
 
     fn all_keys_up(&mut self) {
@@ -263,13 +398,29 @@ impl HyprlandVirtualInput {
     fn dispatch_pending(&mut self) -> Result<()> {
         self.event_queue
             .dispatch_pending(&mut self.state)
-            .map_err(|err| LinuxInputError::HyprlandVirtualInputInit(err.to_string()))?;
+            .map_err(|err| LinuxInputError::HyprlandVirtualInputConnection(err.to_string()))?;
         Ok(())
     }
 
     fn time_ms(&self) -> u32 {
         let elapsed = self.started_at.elapsed().as_millis();
         elapsed.min(u128::from(u32::MAX)) as u32
+    }
+}
+
+impl InputSink for HyprlandVirtualInput {
+    fn write(&mut self, event: InputEvent) {
+        self.write_event(event);
+    }
+
+    fn flush(&mut self) -> Result<bool> {
+        match self.connection.flush() {
+            Ok(()) => Ok(true),
+            Err(WaylandError::Io(error)) if error.kind() == ErrorKind::WouldBlock => Ok(false),
+            Err(error) => Err(LinuxInputError::HyprlandVirtualInputConnection(
+                error.to_string(),
+            )),
+        }
     }
 }
 
@@ -468,6 +619,162 @@ fn linux_button_code(button: MouseButton) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Accepts flushes only while `open`, like a socket nobody reads.
+    #[derive(Default)]
+    struct FakeSocket {
+        open: bool,
+        unsent: usize,
+        delivered: Vec<InputEvent>,
+    }
+
+    impl InputSink for FakeSocket {
+        fn write(&mut self, event: InputEvent) {
+            self.unsent += 1;
+            assert_eq!(self.unsent, 1, "wrote more while earlier data was unsent");
+            self.delivered.push(event);
+        }
+
+        fn flush(&mut self) -> Result<bool> {
+            if self.open {
+                self.unsent = 0;
+            }
+            Ok(self.open)
+        }
+    }
+
+    fn key(evdev_code: u16, down: bool) -> InputEvent {
+        InputEvent::Key { evdev_code, down }
+    }
+
+    fn motion(dx: f64, dy: f64) -> InputEvent {
+        InputEvent::PointerMotion { dx, dy }
+    }
+
+    #[test]
+    fn a_full_socket_keeps_every_event_in_order() {
+        let mut socket = FakeSocket::default();
+        let mut waiting = WaitingInput::default();
+        for event in [
+            key(30, true),
+            motion(1.0, 2.0),
+            motion(3.0, -1.0),
+            key(30, false),
+            motion(5.0, 5.0),
+        ] {
+            waiting.push(event).unwrap();
+            assert!(!waiting.send(&mut socket).unwrap());
+        }
+
+        socket.open = true;
+        assert!(waiting.send(&mut socket).unwrap());
+        assert_eq!(
+            socket.delivered,
+            [
+                key(30, true),
+                motion(4.0, 1.0),
+                key(30, false),
+                motion(5.0, 5.0)
+            ]
+        );
+        assert!(waiting.events.is_empty() && !waiting.unflushed);
+    }
+
+    #[test]
+    fn a_long_block_merges_motion_instead_of_failing() {
+        let mut socket = FakeSocket::default();
+        let mut waiting = WaitingInput::default();
+        for _ in 0..MAX_WAITING_EVENTS * 2 {
+            waiting.push(motion(1.0, 0.0)).unwrap();
+            assert!(!waiting.send(&mut socket).unwrap());
+        }
+        socket.open = true;
+        assert!(waiting.send(&mut socket).unwrap());
+        let total: f64 = socket
+            .delivered
+            .iter()
+            .map(|event| match event {
+                InputEvent::PointerMotion { dx, .. } => *dx,
+                other => panic!("unexpected {other:?}"),
+            })
+            .sum();
+        assert_eq!(total, (MAX_WAITING_EVENTS * 2) as f64);
+    }
+
+    #[test]
+    fn a_compositor_that_never_reads_is_reported() {
+        let mut waiting = WaitingInput::default();
+        for index in 0..MAX_WAITING_EVENTS {
+            waiting.push(key(30, index % 2 == 0)).unwrap();
+        }
+        assert!(matches!(
+            waiting.push(key(30, true)),
+            Err(LinuxInputError::HyprlandVirtualInputStalled(_))
+        ));
+    }
+
+    /// The real Wayland socket reports being full as `WouldBlock`, and
+    /// carries on afterwards without losing or repeating bytes.
+    #[test]
+    fn a_wayland_connection_recovers_after_its_socket_was_full() {
+        use std::{io::Read, os::unix::net::UnixStream};
+        use wayland_client::protocol::wl_display;
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut requests = 0;
+        loop {
+            connection
+                .send_request(
+                    &connection.display(),
+                    wl_display::Request::Sync {},
+                    Some(Arc::new(IgnoreEvents)),
+                )
+                .unwrap();
+            requests += 1;
+            match connection.flush() {
+                Ok(()) => assert!(requests < 1_000_000, "the socket never filled up"),
+                Err(WaylandError::Io(error)) => {
+                    assert_eq!(error.kind(), ErrorKind::WouldBlock);
+                    break;
+                }
+                Err(error) => panic!("unexpected {error}"),
+            }
+        }
+
+        server.set_nonblocking(true).unwrap();
+        let mut received = 0;
+        let mut buffer = [0; 65536];
+        let mut flushed = false;
+        while !flushed {
+            while let Ok(count) = server.read(&mut buffer) {
+                received += count;
+            }
+            flushed = connection.flush().is_ok();
+        }
+        while let Ok(count) = server.read(&mut buffer) {
+            received += count;
+        }
+        // One wl_display.sync is 12 bytes.
+        assert_eq!(received, requests * 12);
+    }
+
+    struct IgnoreEvents;
+
+    impl wayland_client::backend::ObjectData for IgnoreEvents {
+        fn event(
+            self: Arc<Self>,
+            _: &wayland_client::backend::Backend,
+            _: wayland_client::backend::protocol::Message<
+                wayland_client::backend::ObjectId,
+                std::os::fd::OwnedFd,
+            >,
+        ) -> Option<Arc<dyn wayland_client::backend::ObjectData>> {
+            None
+        }
+
+        fn destroyed(&self, _: wayland_client::backend::ObjectId) {}
+    }
 
     #[test]
     fn tracks_control_modifier_mask() {

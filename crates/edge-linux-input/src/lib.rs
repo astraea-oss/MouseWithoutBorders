@@ -46,6 +46,10 @@ pub enum LinuxInputError {
     LibeiMissingDevice(&'static str),
     #[error("failed to initialize Hyprland virtual input backend: {0}")]
     HyprlandVirtualInputInit(String),
+    #[error("Hyprland virtual input connection failed: {0}")]
+    HyprlandVirtualInputConnection(String),
+    #[error("Hyprland stopped reading virtual input ({0} events waiting)")]
+    HyprlandVirtualInputStalled(usize),
     #[error("Hyprland virtual input backend is unavailable on this platform")]
     HyprlandVirtualInputUnsupportedPlatform,
     #[error("Hyprland virtual input backend lock was poisoned")]
