@@ -27,8 +27,17 @@ pub use device::{AudioPlayer, play_test_tone};
 pub const OUTPUT_PREBUFFER_MS: u32 = 30;
 /// Queue depth the rate correction steers towards.
 pub const OUTPUT_TARGET_MS: u32 = 60;
-/// Hard ring capacity; frames beyond it are dropped and counted.
-pub const OUTPUT_QUEUE_LIMIT_MS: u32 = 180;
+/// Queue depth used for a while after audio arrived late, so the next short
+/// network stall is less likely to be heard.
+pub const OUTPUT_ROUGH_TARGET_MS: u32 = 120;
+/// How long playback must run without trouble before the queue shrinks again.
+const ROUGH_PERIOD_MS: u32 = 60_000;
+/// Longest delay allowed to build up. Beyond it, playback skips to the newest
+/// audio and counts what it skipped.
+pub const OUTPUT_QUEUE_LIMIT_MS: u32 = 240;
+/// Room above the queue limit for audio that arrives all at once after a
+/// network stall, so the newest audio is kept and the oldest is skipped.
+pub const OUTPUT_BURST_ROOM_MS: u32 = 4_000;
 /// Largest playback-rate adjustment, ±0.5 %.
 const MAX_CLOCK_CORRECTION: f64 = 0.005;
 /// Full correction is reached when the smoothed queue is 25 % off target.
@@ -50,6 +59,9 @@ struct AudioRing {
     capacity: usize,
     read: AtomicUsize,
     write: AtomicUsize,
+    /// Depth the producer's rate correction steers towards, in samples. The
+    /// consumer raises it while the network is rough.
+    target: AtomicUsize,
 }
 
 // The private ring is accessible only through the unique, non-cloneable
@@ -75,6 +87,10 @@ impl AudioProducer {
         self.0.len()
     }
 
+    fn target(&self) -> usize {
+        self.0.target.load(Ordering::Relaxed)
+    }
+
     fn push_slice_aligned(&mut self, input: &[f32], alignment: usize) -> usize {
         self.0.push_slice_aligned(input, alignment)
     }
@@ -87,6 +103,20 @@ impl AudioConsumer {
 
     fn pop(&mut self) -> Option<f32> {
         self.0.pop()
+    }
+
+    fn set_target(&self, samples: usize) {
+        self.0.target.store(samples, Ordering::Relaxed);
+    }
+
+    /// Discards up to `count` of the oldest samples and returns how many.
+    fn skip(&mut self, count: usize) -> usize {
+        let count = count.min(self.0.len());
+        let read = self.0.read.load(Ordering::Relaxed);
+        self.0
+            .read
+            .store(read.wrapping_add(count), Ordering::Release);
+        count
     }
 }
 
@@ -102,6 +132,7 @@ impl AudioRing {
             capacity,
             read: AtomicUsize::new(0),
             write: AtomicUsize::new(0),
+            target: AtomicUsize::new(0),
         }
     }
 
@@ -341,14 +372,43 @@ impl QueueAverage {
     }
 }
 
-/// Output-callback state: prebuffering, underrun detection, and short fades so
-/// starting, stopping, and running dry never produce a hard step.
+/// Queue depths used by the output callback, in interleaved samples.
+#[derive(Debug, Clone, Copy)]
+struct PlayoutDepths {
+    prebuffer: usize,
+    target: usize,
+    rough_target: usize,
+    limit: usize,
+    /// Trouble-free playback needed before returning to `target`.
+    rough_period: usize,
+}
+
+impl PlayoutDepths {
+    fn new(rate: u32, channels: usize, limit_ms: u32) -> Self {
+        let samples = |ms| duration_samples(rate, channels, ms);
+        Self {
+            prebuffer: samples(OUTPUT_PREBUFFER_MS),
+            target: samples(OUTPUT_TARGET_MS),
+            rough_target: samples(OUTPUT_ROUGH_TARGET_MS),
+            limit: samples(limit_ms),
+            rough_period: samples(ROUGH_PERIOD_MS),
+        }
+    }
+}
+
+/// Output-callback state: prebuffering, underrun detection, skipping to the
+/// newest audio after a stall, and short fades so none of these produce a hard
+/// step.
 struct PlayoutState {
     ring: AudioConsumer,
     stats: Arc<PlaybackStats>,
     channels: usize,
-    prebuffer_samples: usize,
+    depths: PlayoutDepths,
     playing: bool,
+    /// Fading out before skipping to the newest audio.
+    skipping: bool,
+    /// Samples left to play before the queue may shrink to its normal depth.
+    rough_remaining: usize,
     gain: f32,
     last_frame: Vec<f32>,
 }
@@ -358,15 +418,18 @@ impl PlayoutState {
         ring: AudioConsumer,
         stats: Arc<PlaybackStats>,
         channels: usize,
-        prebuffer_samples: usize,
+        depths: PlayoutDepths,
     ) -> Self {
         let channels = channels.max(1);
+        ring.set_target(depths.target);
         Self {
             ring,
             stats,
             channels,
-            prebuffer_samples,
+            depths,
             playing: false,
+            skipping: false,
+            rough_remaining: 0,
             gain: 0.0,
             last_frame: vec![0.0; channels],
         }
@@ -375,18 +438,30 @@ impl PlayoutState {
     /// Fills interleaved output samples from the ring.
     pub fn render(&mut self, output: &mut [f32]) {
         let step = 1.0 / FADE_FRAMES as f32;
+        self.recover(output.len());
+        if self.ring.len() > self.depths.limit {
+            self.skipping = true;
+        }
         for frame in output.chunks_mut(self.channels) {
-            if !self.playing && self.ring.len() >= self.prebuffer_samples.max(self.channels) {
+            if self.skipping && self.gain < step * 0.5 {
+                self.skip_to_newest();
+            }
+            if !self.playing && self.ring.len() >= self.depths.prebuffer.max(self.channels) {
                 self.playing = true;
             }
             if self.playing && self.ring.len() >= self.channels {
                 for sample in &mut self.last_frame {
                     *sample = self.ring.pop().unwrap_or(0.0);
                 }
-                self.gain = (self.gain + step).min(1.0);
+                self.gain = if self.skipping {
+                    (self.gain - step).max(0.0)
+                } else {
+                    (self.gain + step).min(1.0)
+                };
             } else {
                 if self.playing {
                     self.playing = false;
+                    self.expect_rough();
                     self.stats.output_underruns.fetch_add(1, Ordering::Relaxed);
                 }
                 // Decay the last real frame instead of jumping to silence.
@@ -399,6 +474,32 @@ impl PlayoutState {
         self.stats
             .queued_output_samples
             .store(self.ring.len(), Ordering::Relaxed);
+    }
+
+    /// Drops the oldest audio so that playback continues close to live.
+    fn skip_to_newest(&mut self) {
+        self.skipping = false;
+        self.expect_rough();
+        let excess = self.ring.len().saturating_sub(self.depths.rough_target);
+        let skipped = self.ring.skip(excess / self.channels * self.channels);
+        self.stats
+            .dropped_output_frames
+            .fetch_add((skipped / self.channels) as u64, Ordering::Relaxed);
+    }
+
+    /// Keeps a deeper queue for a while, because stalls tend to come in groups.
+    fn expect_rough(&mut self) {
+        self.rough_remaining = self.depths.rough_period;
+        self.ring.set_target(self.depths.rough_target);
+    }
+
+    fn recover(&mut self, played: usize) {
+        if self.rough_remaining > 0 && self.playing {
+            self.rough_remaining = self.rough_remaining.saturating_sub(played);
+            if self.rough_remaining == 0 {
+                self.ring.set_target(self.depths.target);
+            }
+        }
     }
 }
 
@@ -564,7 +665,7 @@ mod tests {
     fn playout_prebuffers_fades_in_and_fades_out_on_underrun() {
         let (mut producer, consumer) = audio_ring(4_096);
         let stats = Arc::new(PlaybackStats::default());
-        let mut playout = PlayoutState::new(consumer, stats.clone(), 2, 200);
+        let mut playout = PlayoutState::new(consumer, stats.clone(), 2, TEST_DEPTHS);
 
         let mut output = vec![1.0; 40];
         playout.render(&mut output);
@@ -595,5 +696,86 @@ mod tests {
         );
         assert!(output.windows(2).all(|pair| pair[1] <= pair[0] + 1e-6));
         assert_eq!(*output.last().unwrap(), 0.0, "fully silent after the fade");
+    }
+
+    /// Stereo, so each frame is two samples.
+    const TEST_DEPTHS: PlayoutDepths = PlayoutDepths {
+        prebuffer: 200,
+        target: 400,
+        rough_target: 800,
+        limit: 1_600,
+        rough_period: 4_000,
+    };
+
+    fn ramp(from: usize, to: usize) -> Vec<f32> {
+        (from..to)
+            .flat_map(|frame| [frame as f32, frame as f32])
+            .collect()
+    }
+
+    #[test]
+    fn a_late_burst_skips_to_the_newest_audio() {
+        let (mut producer, consumer) = audio_ring(100_000);
+        let stats = Arc::new(PlaybackStats::default());
+        let mut playout = PlayoutState::new(consumer, stats.clone(), 2, TEST_DEPTHS);
+
+        producer.push_slice_aligned(&ramp(0, 200), 2);
+        playout.render(&mut [0.0; 200]);
+        assert_eq!(stats.dropped_output_frames.load(Ordering::Relaxed), 0);
+
+        // A stall ends: 10,000 frames arrive at once.
+        assert_eq!(
+            producer.push_slice_aligned(&ramp(200, 10_200), 2),
+            20_000,
+            "the ring has room for the whole burst"
+        );
+        let mut output = vec![0.0; 400];
+        playout.render(&mut output);
+
+        // Everything between the fade-out and the last 400 frames is skipped.
+        let played = 100 + FADE_FRAMES;
+        assert_eq!(
+            stats.dropped_output_frames.load(Ordering::Relaxed) as usize,
+            10_200 - played - 400
+        );
+        assert_eq!(output[399], 9_951.0, "playing the newest audio");
+        assert!(output[FADE_FRAMES * 2 - 1] < 0.1, "faded out first");
+        assert!(output[FADE_FRAMES * 2] < 9_800.0 * 0.05, "then faded in");
+        assert_eq!(stats.output_underruns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_burst_within_the_limit_is_played_in_full() {
+        let (mut producer, consumer) = audio_ring(100_000);
+        let stats = Arc::new(PlaybackStats::default());
+        let mut playout = PlayoutState::new(consumer, stats.clone(), 2, TEST_DEPTHS);
+        producer.push_slice_aligned(&vec![0.5; 1_600], 2);
+        playout.render(&mut [0.0; 1_600]);
+        assert_eq!(stats.dropped_output_frames.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.output_underruns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_queue_stays_deeper_after_trouble_then_shrinks() {
+        let (mut producer, consumer) = audio_ring(100_000);
+        let stats = Arc::new(PlaybackStats::default());
+        let mut playout = PlayoutState::new(consumer, stats, 2, TEST_DEPTHS);
+        assert_eq!(producer.target(), 400);
+
+        producer.push_slice_aligned(&vec![0.5; 200], 2);
+        playout.render(&mut [0.0; 400]);
+        assert_eq!(producer.target(), 800, "ran dry");
+
+        // Silence while nothing arrives does not count as smooth playback.
+        for _ in 0..20 {
+            playout.render(&mut [0.0; 400]);
+        }
+        assert_eq!(producer.target(), 800);
+
+        for _ in 0..12 {
+            producer.push_slice_aligned(&vec![0.5; 400], 2);
+            playout.render(&mut [0.0; 400]);
+        }
+        assert_eq!(producer.target(), 400, "back to normal");
     }
 }

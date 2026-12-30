@@ -517,7 +517,7 @@ fn warn_audio_loss(report: &AudioLossReport) {
         tracing::warn!(
             dropped_output_ms = report.dropped_output_ms,
             dropped_output_frames = report.dropped_output_frames,
-            "Linux audio output queue full; decoded audio discarded"
+            "Linux audio arrived too late; skipped to the newest audio"
         );
     }
 }

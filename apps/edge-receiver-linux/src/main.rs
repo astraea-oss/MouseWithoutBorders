@@ -564,6 +564,7 @@ async fn connect_linux_peer(
         .with_context(|| format!("failed to connect to {endpoint}"))?;
     let peer_ip = stream.peer_addr()?.ip();
     configure_controller_socket(&stream)?;
+    mark_urgent(&stream, peer_ip);
     // Trust is checked after the handshake, against every paired computer,
     // the same way an incoming computer is checked.
     let (mut session, peer_fingerprint) = time::timeout(
@@ -938,6 +939,7 @@ async fn run_linux_controller_session(
         })
         .await?,
     );
+    mark_urgent(audio_socket.as_ref(), peer_ip);
     let mut audio_sender: Option<edge_linux_audio::LinuxAudioSender> = None;
     let mut audio_receiver: Option<edge_linux_audio::LinuxAudioReceiver> = None;
     let (audio_start_tx, mut audio_start_rx) = mpsc::unbounded_channel::<AudioStartResult>();
@@ -3028,6 +3030,8 @@ async fn run_node(
                 .await
                 .context("failed to bind Linux audio UDP socket")?,
         );
+        mark_urgent(session.get_ref(), addr.ip());
+        mark_urgent(audio_socket.as_ref(), addr.ip());
 
         let replaced = Notify::new();
         let local_fingerprint = identity.fingerprint();
@@ -3150,6 +3154,29 @@ fn configure_controller_socket(stream: &TcpStream) -> Result<()> {
     let _ = stream;
     Ok(())
 }
+
+/// DSCP "expedited forwarding", as an IP traffic class byte. Wi-Fi sends
+/// packets marked this way ahead of downloads and file copies.
+const URGENT_TRAFFIC_CLASS: u32 = 46 << 2;
+
+/// Asks the network to send this socket's packets ahead of bulk traffic. Used
+/// for computer-to-computer input and audio, not for phone sessions, which can
+/// carry video. A network may ignore the mark, so failing to set it is logged
+/// and never ends a session.
+#[cfg(target_os = "linux")]
+fn mark_urgent<S: std::os::fd::AsFd>(socket: &S, peer: std::net::IpAddr) {
+    let socket = SockRef::from(socket);
+    let result = match peer {
+        std::net::IpAddr::V4(_) => socket.set_tos_v4(URGENT_TRAFFIC_CLASS),
+        std::net::IpAddr::V6(_) => socket.set_tclass_v6(URGENT_TRAFFIC_CLASS),
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, %peer, "couldn't mark this connection's traffic as urgent");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mark_urgent<S>(_socket: &S, _peer: std::net::IpAddr) {}
 
 fn install_receiver_panic_log(log_path: PathBuf) {
     std::panic::set_hook(Box::new(move |panic_info| {
@@ -5792,6 +5819,27 @@ mod tests {
             SockRef::from(&server).tcp_user_timeout().unwrap(),
             Some(CONTROLLER_STALL_TIMEOUT)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn computer_traffic_is_marked_urgent() {
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = TcpListener::bind(address).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let stream = TcpStream::connect(address).await.unwrap();
+            let audio = Arc::new(UdpSocket::bind((address.ip(), 0)).await.unwrap());
+            mark_urgent(&stream, address.ip());
+            mark_urgent(audio.as_ref(), address.ip());
+            for socket in [SockRef::from(&stream), SockRef::from(audio.as_ref())] {
+                let class = if address.is_ipv4() {
+                    socket.tos_v4()
+                } else {
+                    socket.tclass_v6()
+                };
+                assert_eq!(class.unwrap(), URGENT_TRAFFIC_CLASS);
+            }
+        }
     }
 
     #[tokio::test]
