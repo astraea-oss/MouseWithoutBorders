@@ -2659,6 +2659,7 @@ async fn run_node(
                         Err(error) => {
                             let message = error.to_string();
                             if last_dial_error.as_deref() != Some(message.as_str()) {
+                                tracing::warn!(endpoint, error = %format!("{error:#}"), "connecting to the other computer failed");
                                 append_portable_log(
                                     &log_path,
                                     format!("connecting to {endpoint} failed: {error:#}"),
@@ -2762,6 +2763,7 @@ async fn run_node(
                             hub.disconnected_by_user();
                         }
                         Err(error) => {
+                            tracing::warn!(peer = %peer_name, error = %format!("{error:#}"), "session ended");
                             append_portable_log(
                                 &log_path,
                                 format!("session with {peer_name} ended: {error:#}"),
@@ -2805,7 +2807,7 @@ async fn run_node(
         }
 
         let pin_status = pins.status(&hello.device_name, &peer_fingerprint);
-        let controller_trusted = pin_status.is_trusted();
+        let controller_trusted = is_paired_computer(&pin_status, &peer_fingerprint, &pins, &config);
         let session_pairing_armed = pairing_armed || matches!(pin_status, PinStatus::Unknown);
         let controller_supports_pairing_confirmation = hello
             .extensions
@@ -2879,6 +2881,13 @@ async fn run_node(
                 if !session_pairing_armed || !peer_armed {
                     let message = "the saved peer identity changed; choose 'Pair or replace peer...' on both computers";
                     reject_pairing(&mut session, "pairing_not_armed", message).await;
+                    tracing::warn!(
+                        %addr,
+                        peer = %hello.device_name,
+                        locally_trusted = controller_trusted,
+                        peer_trusted,
+                        "rejected a computer that is not paired on both sides"
+                    );
                     hub.error(message.to_string());
                     append_portable_log(&log_path, message);
                     continue;
@@ -2971,6 +2980,9 @@ async fn run_node(
             hub.set_peer_name(&peer_fingerprint, &hello.device_name);
         }
         hub.connected(hello.device_name.clone());
+        // A dial that was due before this connection arrived must not fire the
+        // moment the session ends; the loop schedules the next one afresh.
+        dial_at = None;
         let controller_supports_audio_playback = hello
             .node_capabilities
             .contains(&NodeCapability::AudioPlaybackV1);
@@ -3527,6 +3539,26 @@ fn paired_computer_keys(pins: &PinStore, config: &AppConfig) -> Vec<String> {
         keys.push(legacy.clone());
     }
     keys
+}
+
+/// Whether an incoming computer is trusted, by the same keys dialling uses.
+///
+/// Older dialling configs keep the peer's key only in the config file. Checking
+/// just the pin store made this computer connect out to a peer whose own
+/// connections it refused. A name pinned to a different key stays untrusted.
+fn is_paired_computer(
+    pin_status: &PinStatus,
+    peer_fingerprint: &str,
+    pins: &PinStore,
+    config: &AppConfig,
+) -> bool {
+    match pin_status {
+        PinStatus::Trusted => true,
+        PinStatus::Changed { .. } => false,
+        PinStatus::Unknown => paired_computer_keys(pins, config)
+            .iter()
+            .any(|key| key == peer_fingerprint),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -5901,6 +5933,29 @@ max_image_bytes = 4194304
         assert_eq!(paired_computer_keys(&pins, &config), ["bb:02", "cc:03"]);
         config.peer.pinned_fingerprint = "bb:02".to_string();
         assert_eq!(paired_computer_keys(&pins, &config), ["bb:02"]);
+    }
+
+    #[test]
+    fn an_incoming_computer_is_trusted_by_the_same_keys_as_an_outgoing_one() {
+        let trusted = |pins: &PinStore, config: &AppConfig, name: &str, key: &str| {
+            is_paired_computer(&pins.status(name, key), key, pins, config)
+        };
+        let mut pins = PinStore::default();
+        let mut config = AppConfig::receiver_default();
+        assert!(!trusted(&pins, &config, "Lua", "bb:02"));
+
+        // Paired by an older version: the key is only in the config file.
+        config.peer.pinned_fingerprint = "bb:02".to_string();
+        assert!(trusted(&pins, &config, "Lua", "bb:02"));
+        assert!(!trusted(&pins, &config, "Lua", "cc:03"));
+
+        // Paired again with a new key: the old config key no longer counts.
+        pins.pin("Lua", "cc:03");
+        assert!(trusted(&pins, &config, "Lua", "cc:03"));
+        assert!(!trusted(&pins, &config, "Lua", "bb:02"));
+
+        // A paired computer that was renamed keeps its key.
+        assert!(trusted(&pins, &config, "Lua laptop", "cc:03"));
     }
 
     #[test]
