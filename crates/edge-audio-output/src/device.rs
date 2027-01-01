@@ -14,8 +14,9 @@ use cpal::{
 use edge_audio::{FRAME_MS, SAMPLE_RATE, SAMPLES_PER_CHANNEL};
 
 use crate::{
-    AudioProducer, OUTPUT_PREBUFFER_MS, OUTPUT_QUEUE_LIMIT_MS, OUTPUT_TARGET_MS, OutputConverter,
-    PlaybackStats, PlayoutState, QueueAverage, audio_ring, clock_correction, duration_samples,
+    AudioProducer, OUTPUT_BURST_ROOM_MS, OUTPUT_QUEUE_LIMIT_MS, OUTPUT_TARGET_MS, OutputConverter,
+    PlaybackStats, PlayoutDepths, PlayoutState, QueueAverage, audio_ring, clock_correction,
+    duration_samples,
 };
 
 /// Overrides CPAL's host choice, for example `ALSA` or `PipeWire`.
@@ -26,7 +27,6 @@ pub struct AudioPlayer {
     ring: AudioProducer,
     converter: OutputConverter,
     stats: Arc<PlaybackStats>,
-    target_queue_samples: usize,
     queue_average: QueueAverage,
     output_name: String,
     _stream: StreamThread,
@@ -57,9 +57,9 @@ impl AudioPlayer {
 
     /// Plays on the output whose device ID is `device` (a PipeWire node name),
     /// or the default output when it is `None` or the current host has no such
-    /// device. The queue holds up to `queue_limit_ms`, at least
-    /// [`OUTPUT_QUEUE_LIMIT_MS`]; senders on Wi-Fi deliver in bursts that a
-    /// short queue would drop.
+    /// device. Playback may fall behind by up to `queue_limit_ms`, at least
+    /// [`OUTPUT_QUEUE_LIMIT_MS`], before it skips to the newest audio; senders
+    /// on Wi-Fi deliver in bursts that a short queue would drop.
     pub fn open(
         stats: Arc<PlaybackStats>,
         device: Option<String>,
@@ -101,11 +101,6 @@ impl AudioPlayer {
             ring: opened.ring,
             converter: OutputConverter::new(opened.output_rate, opened.output_channels),
             stats,
-            target_queue_samples: duration_samples(
-                opened.output_rate,
-                opened.output_channels,
-                OUTPUT_TARGET_MS,
-            ),
             queue_average: QueueAverage::default(),
             output_name: opened.output_name,
             _stream: StreamThread { _stop: stop_tx },
@@ -127,7 +122,7 @@ impl AudioPlayer {
     /// the queue stays near its target and clock drift cannot accumulate.
     pub fn push_48k_stereo(&mut self, pcm: &[f32]) {
         let queued = self.queue_average.update(self.ring.len());
-        let rate_scale = clock_correction(queued, self.target_queue_samples);
+        let rate_scale = clock_correction(queued, self.ring.target());
         let converted = self.converter.convert(pcm, rate_scale);
         let channels = self.converter.output_channels().max(1);
         let pushed = self.ring.push_slice_aligned(&converted, channels);
@@ -193,7 +188,7 @@ fn open_stream(
     let (ring, consumer) = audio_ring(duration_samples(
         output_rate,
         output_channels,
-        queue_limit_ms,
+        queue_limit_ms + OUTPUT_BURST_ROOM_MS,
     ));
     stats.output_samples_per_ms.store(
         duration_samples(output_rate, output_channels, 1).max(1),
@@ -207,7 +202,7 @@ fn open_stream(
         consumer,
         stats,
         output_channels,
-        duration_samples(output_rate, output_channels, OUTPUT_PREBUFFER_MS),
+        PlayoutDepths::new(output_rate, output_channels, queue_limit_ms),
     );
     let stream = match sample_format {
         SampleFormat::F32 => build_stream::<f32>(&device, config, playout)?,
